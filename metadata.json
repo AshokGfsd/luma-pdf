@@ -1,0 +1,6 @@
+{
+  "name": "pagelock-pdf",
+  "description": "Universal TypeScript HTML-to-PDF generation package for browser and Node.js with exact page sizing, smart pagination, modern CSS support, and structured error handling.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
