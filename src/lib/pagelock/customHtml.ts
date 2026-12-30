@@ -1,7 +1,7 @@
 import { PdfEnvironmentError, PdfValidationError } from './errors';
 import { buildPrintCss, resolvePageGeometry } from './geometry';
 import { interpolateTokens } from './pagination';
-import type { PdfConfig, PdfGenerationResult } from './types';
+import type { PageMarginBoxPosition, PageMarginBoxRule, PdfConfig, PdfGenerationResult } from './types';
 import { renderHtmlToVectorPdf } from './vectorHtmlPdf';
 
 export interface HtmlStarterSnippet {
@@ -249,6 +249,7 @@ export interface DetectedPageRule {
   hasExplicitMargin: boolean;
   marginMm: { top: number; right: number; bottom: number; left: number } | null;
   sizeHint: string | null;
+  marginBoxes: PageMarginBoxRule[];
 }
 
 function parseCssLengthToMm(token: string): number | null {
@@ -274,6 +275,28 @@ function parseCssLengthToMm(token: string): number | null {
   }
 }
 
+function parseCssLengthToPx(token: string): number | undefined {
+  const t = token.trim().toLowerCase();
+  const m = t.match(/^([\d.]+)(px|pt|mm|cm|in)$/);
+  if (!m) return undefined;
+  const v = Number(m[1]);
+  if (!Number.isFinite(v) || v <= 0) return undefined;
+  switch (m[2]) {
+    case 'px':
+      return v;
+    case 'pt':
+      return (v * 96) / 72;
+    case 'mm':
+      return (v * 96) / 25.4;
+    case 'cm':
+      return (v * 960) / 25.4;
+    case 'in':
+      return v * 96;
+    default:
+      return undefined;
+  }
+}
+
 export function parsePageMarginShorthand(rawMargin: string): { top: number; right: number; bottom: number; left: number } | null {
   const parts = rawMargin.trim().split(/\s+/).map(parseCssLengthToMm);
   if (!parts.length || parts.some((p) => p === null)) return null;
@@ -284,15 +307,110 @@ export function parsePageMarginShorthand(rawMargin: string): { top: number; righ
   return { top: nums[0], right: nums[1], bottom: nums[2], left: nums[3] };
 }
 
+/** Parses CSS content expression like `"Page " counter(page) " of " counter(pages)` into `{page}`/`{pages}` template. */
+function parseCssCounterContent(rawExpr: string): string {
+  const tokenRe = /"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|counter\(\s*(page|pages)(?:\s*,\s*[a-z-]+)?\s*\)/gi;
+  let out = '';
+  let matched = false;
+  let m: RegExpExecArray | null;
+  while ((m = tokenRe.exec(rawExpr)) !== null) {
+    matched = true;
+    if (m[1] !== undefined) {
+      out += m[1].replace(/\\"/g, '"').replace(/\\\\/g, '\\');
+    } else if (m[2] !== undefined) {
+      out += m[2].replace(/\\'/g, "'").replace(/\\\\/g, '\\');
+    } else if (m[3] !== undefined) {
+      out += m[3].toLowerCase() === 'pages' ? '{pages}' : '{page}';
+    }
+  }
+  return matched ? out : '';
+}
+
+const VALID_MARGIN_POSITIONS: ReadonlySet<string> = new Set([
+  'top-left',
+  'top-center',
+  'top-right',
+  'bottom-left',
+  'bottom-center',
+  'bottom-right',
+]);
+
+/** Extracts nested @top- and @bottom- margin-box rules from inside a brace-balanced @page body. */
+export function parsePageMarginBoxes(atPageInner: string): {
+  boxes: PageMarginBoxRule[];
+  topLevelDeclarations: string;
+} {
+  const boxes: PageMarginBoxRule[] = [];
+  const boxRe = /@(top-left|top-center|top-right|bottom-left|bottom-center|bottom-right)\s*\{([^}]*)\}/gi;
+  const topLevelDeclarations = atPageInner.replace(boxRe, '');
+  let m: RegExpExecArray | null;
+  while ((m = boxRe.exec(atPageInner)) !== null) {
+    const pos = m[1].toLowerCase();
+    if (!VALID_MARGIN_POSITIONS.has(pos)) continue;
+    const decls = m[2];
+    const contentMatch = decls.match(/content\s*:\s*([^;]+)/i);
+    if (!contentMatch) continue;
+    const contentTemplate = parseCssCounterContent(contentMatch[1].trim());
+    if (!contentTemplate) continue;
+    const fontSizeMatch = decls.match(/font-size\s*:\s*([^;]+)/i);
+    const colorMatch = decls.match(/color\s*:\s*([^;]+)/i);
+    const fontWeightMatch = decls.match(/font-weight\s*:\s*([^;]+)/i);
+    const fontFamilyMatch = decls.match(/font-family\s*:\s*([^;]+)/i);
+    const hasBorderRule = /border-(?:top|bottom)\s*:/i.test(decls);
+
+    const parsedWeight = fontWeightMatch
+      ? fontWeightMatch[1].trim().toLowerCase() === 'bold'
+        ? 700
+        : parseInt(fontWeightMatch[1].trim(), 10) || undefined
+      : undefined;
+
+    boxes.push({
+      position: pos as PageMarginBoxPosition,
+      contentTemplate,
+      fontSizePx: fontSizeMatch ? parseCssLengthToPx(fontSizeMatch[1]) : undefined,
+      color: colorMatch ? colorMatch[1].trim() : undefined,
+      fontWeight: parsedWeight,
+      fontFamily: fontFamilyMatch ? fontFamilyMatch[1].trim() : undefined,
+      borderRule: hasBorderRule,
+    });
+  }
+  return { boxes, topLevelDeclarations };
+}
+
+/** Finds a brace-balanced `@page { ... }` block (safely handling nested margin boxes). */
+function findAtPageBlock(css: string): { full: string; inner: string; start: number; end: number } | null {
+  const startMatch = css.match(/@page\s*\{/i);
+  if (!startMatch || startMatch.index === undefined) return null;
+  const openIdx = startMatch.index + startMatch[0].length - 1;
+  let depth = 0;
+  for (let i = openIdx; i < css.length; i++) {
+    const ch = css[i];
+    if (ch === '{') depth += 1;
+    else if (ch === '}') {
+      depth -= 1;
+      if (depth === 0) {
+        return {
+          full: css.slice(startMatch.index, i + 1),
+          inner: css.slice(openIdx + 1, i),
+          start: startMatch.index,
+          end: i + 1,
+        };
+      }
+    }
+  }
+  return null;
+}
+
 export function isFullHtmlDocument(rawHtml: string): boolean {
   return /<html\b|<!doctype\s+html/i.test(rawHtml);
 }
 
-/** Extracts any explicit @page { ... } rule written inside user-pasted HTML. */
+/** Extracts any explicit @page { ... } rule (including nested margin boxes) written inside user-pasted HTML. */
 export function detectEmbeddedPageRule(rawHtml: string): DetectedPageRule | null {
-  const match = rawHtml.match(/@page\s*\{([^}]*)\}/i);
-  if (!match) return null;
-  const body = match[1].trim();
+  const block = findAtPageBlock(rawHtml);
+  if (!block) return null;
+  const { boxes, topLevelDeclarations } = parsePageMarginBoxes(block.inner);
+  const body = topLevelDeclarations.trim();
   const marginMatch = body.match(/margin\s*:\s*([^;]+)/i);
   const parsedMargin = marginMatch ? parsePageMarginShorthand(marginMatch[1]) : null;
   const hasExplicitMargin = parsedMargin !== null;
@@ -304,11 +422,12 @@ export function detectEmbeddedPageRule(rawHtml: string): DetectedPageRule | null
     parsedMargin.left === 0;
   const sizeMatch = body.match(/size\s*:\s*([^;]+)/i);
   return {
-    raw: `@page { ${body} }`,
+    raw: block.full,
     hasZeroMargin,
     hasExplicitMargin,
     marginMm: parsedMargin,
     sizeHint: sizeMatch ? sizeMatch[1].trim() : null,
+    marginBoxes: boxes,
   };
 }
 
@@ -366,10 +485,38 @@ export function analyzeCustomHtml(
 
   const pageRule = detectEmbeddedPageRule(trimmed);
   if (pageRule) {
+    const label = pageRule.marginBoxes.length > 0
+      ? `Detected @page rule with ${pageRule.marginBoxes.length} dynamic margin box(es)`
+      : `Detected ${pageRule.raw.replace(/\s+/g, ' ').trim()}`;
     results.push({
       level: 'ok',
-      message: `Detected ${pageRule.raw} — honored verbatim with zero double-margin padding.`,
+      message: `${label} — honored verbatim with zero double-margin padding.`,
     });
+    const hasCounter = pageRule.marginBoxes.some((b) => /\{pages?\}/i.test(b.contentTemplate));
+    if (hasCounter) {
+      results.push({
+        level: 'ok',
+        message: 'Dynamic CSS page counters (counter(page) / counter(pages)) detected and updated per page.',
+      });
+    } else {
+      const { bodyHtml } = extractHtmlParts(trimmed);
+      const bodyText = bodyHtml.replace(/<[^>]+>/g, ' ');
+      if (/\bpage\s+\d+\b/i.test(bodyText)) {
+        results.push({
+          level: 'info',
+          message: 'Static "Page N" text detected in HTML body — preserved verbatim (use @page margin boxes with counter(page)/counter(pages) for dynamic numbering).',
+        });
+      }
+    }
+  } else {
+    const { bodyHtml } = extractHtmlParts(trimmed);
+    const bodyText = bodyHtml.replace(/<[^>]+>/g, ' ');
+    if (/\bpage\s+\d+\b/i.test(bodyText)) {
+      results.push({
+        level: 'info',
+        message: 'Static "Page N" text detected in HTML body — preserved verbatim (use @page margin boxes with counter(page)/counter(pages) for dynamic numbering).',
+      });
+    }
   }
 
   if (isFullHtmlDocument(trimmed) && !includeStudioChrome) {
@@ -447,6 +594,12 @@ export function buildCustomHtmlDocument(
     ? `${pageRule.marginMm.top}mm ${pageRule.marginMm.right}mm ${pageRule.marginMm.bottom}mm ${pageRule.marginMm.left}mm`
     : `${geometry.marginMm.top}mm ${geometry.marginMm.right}mm ${geometry.marginMm.bottom}mm ${geometry.marginMm.left}mm`;
 
+  const basePrintCss = buildPrintCss({ ...config, pagination: { ...config.pagination, exactCssPage: !pageRule } }, geometry);
+  const existingAtPage = findAtPageBlock(basePrintCss);
+  const strippedPrintCss = existingAtPage
+    ? basePrintCss.slice(0, existingAtPage.start) + basePrintCss.slice(existingAtPage.end)
+    : basePrintCss;
+
   const safetyCss = `
 ${pageRule ? pageRule.raw : `@page { size: ${geometry.widthMm}mm ${geometry.heightMm}mm; margin: ${effectiveMarginCss}; }`}
 *, *::before, *::after {
@@ -454,8 +607,7 @@ ${pageRule ? pageRule.raw : `@page { size: ${geometry.widthMm}mm ${geometry.heig
   -webkit-print-color-adjust: ${config.pagination.printBackgrounds ? 'exact' : 'economy'} !important;
   print-color-adjust: ${config.pagination.printBackgrounds ? 'exact' : 'economy'} !important;
 }
-${buildPrintCss({ ...config, pagination: { ...config.pagination, exactCssPage: !pageRule } }, geometry)
-  .replace(/@page\s*\{[^}]*\}/i, '')}
+${strippedPrintCss}
 `;
 
   // Full HTML document verbatim mode (no extra headers/footers/placeholder text!)
@@ -574,10 +726,99 @@ export function printHtmlExactVector(htmlDoc: string): void {
 }
 
 /**
+ * Converts opt-in Studio header/footer configuration into dynamic per-page margin-box rules
+ * so {page}/{pages} tokens resolve to real page numbers inside buildVectorPdfBinary.
+ */
+function buildStudioChromeMarginBoxes(config: PdfConfig): PageMarginBoxRule[] {
+  const boxes: PageMarginBoxRule[] = [];
+  const resolveStaticPreservingPageTokens = (raw: string) => {
+    const sentinelP = '__LUMA_PAGE_NUM__';
+    const sentinelT = '__LUMA_TOTAL_PAGES__';
+    return interpolateTokens(
+      raw.replace(/\{page\}/gi, sentinelP).replace(/\{pages\}|\{totalPages\}/gi, sentinelT),
+      1,
+      1,
+    )
+      .replace(new RegExp(sentinelP, 'g'), '{page}')
+      .replace(new RegExp(sentinelT, 'g'), '{pages}');
+  };
+
+  if (config.header.enabled) {
+    const hSkip = !config.header.showOnFirstPage;
+    if (config.header.left.trim()) {
+      boxes.push({
+        position: 'top-left',
+        contentTemplate: resolveStaticPreservingPageTokens(config.header.left),
+        fontSizePx: 9.5,
+        color: '#64748b',
+        borderRule: config.header.borderRule,
+        skipFirstPage: hSkip,
+      });
+    }
+    if (config.header.center.trim()) {
+      boxes.push({
+        position: 'top-center',
+        contentTemplate: resolveStaticPreservingPageTokens(config.header.center),
+        fontSizePx: 9.5,
+        color: '#64748b',
+        borderRule: config.header.borderRule,
+        skipFirstPage: hSkip,
+      });
+    }
+    if (config.header.right.trim()) {
+      boxes.push({
+        position: 'top-right',
+        contentTemplate: resolveStaticPreservingPageTokens(config.header.right),
+        fontSizePx: 9.5,
+        color: '#64748b',
+        borderRule: config.header.borderRule,
+        skipFirstPage: hSkip,
+      });
+    }
+  }
+
+  if (config.footer.enabled) {
+    const fSkip = !config.footer.showOnFirstPage;
+    if (config.footer.left.trim()) {
+      boxes.push({
+        position: 'bottom-left',
+        contentTemplate: resolveStaticPreservingPageTokens(config.footer.left),
+        fontSizePx: 9.5,
+        color: '#64748b',
+        borderRule: config.footer.borderRule,
+        skipFirstPage: fSkip,
+      });
+    }
+    if (config.footer.center.trim()) {
+      boxes.push({
+        position: 'bottom-center',
+        contentTemplate: resolveStaticPreservingPageTokens(config.footer.center),
+        fontSizePx: 9.5,
+        color: '#64748b',
+        borderRule: config.footer.borderRule,
+        skipFirstPage: fSkip,
+      });
+    }
+    if (config.footer.right.trim()) {
+      boxes.push({
+        position: 'bottom-right',
+        contentTemplate: resolveStaticPreservingPageTokens(config.footer.right),
+        fontSizePx: 9.5,
+        color: '#64748b',
+        borderRule: config.footer.borderRule,
+        skipFirstPage: fSkip,
+      });
+    }
+  }
+
+  return boxes;
+}
+
+/**
  * Renders ANY custom HTML + CSS into a crisp, tiny, 100% selectable VECTOR PDF 1.4 binary
  * using zero third-party dependencies — real DOM layout via isolated iframe + pure-TS
  * vector shapes, Bezier rounded corners, skewX/rotate transforms, deduplicated borders,
- * and selectable WinAnsi text operators.
+ * dynamic @page margin-box page counters, and selectable WinAnsi text operators.
  */
 export async function renderCustomHtmlToPdf(
   rawHtml: string,
@@ -591,6 +832,14 @@ export async function renderCustomHtmlToPdf(
     throw new PdfValidationError('Custom HTML content cannot be empty.');
   }
 
-  const htmlDoc = buildCustomHtmlDocument(rawHtml, config, false, includeStudioChrome);
-  return renderHtmlToVectorPdf(htmlDoc, config);
+  const pageRule = detectEmbeddedPageRule(rawHtml);
+  const pageMarginBoxes: PageMarginBoxRule[] = [
+    ...(pageRule?.marginBoxes ?? []),
+    ...(includeStudioChrome ? buildStudioChromeMarginBoxes(config) : []),
+  ];
+
+  // When Studio chrome is enabled for direct PDF export, stamp it dynamically per page
+  // instead of baking hardcoded "Page 1 of 1" HTML into the body flow!
+  const htmlDoc = buildCustomHtmlDocument(rawHtml, config, false, false);
+  return renderHtmlToVectorPdf(htmlDoc, config, { pageMarginBoxes });
 }

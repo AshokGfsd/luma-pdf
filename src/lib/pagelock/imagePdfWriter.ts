@@ -164,28 +164,36 @@ export function computeEnhancedPageSlices(opts: EnhancedPageSliceOptions): Enhan
       break;
     }
 
-    // Reserve vertical space for repeating <thead> on continuation pages so rows are NEVER pushed off-page
+    // Reserve vertical top margin on every continuation / post-break page, plus repeating <thead> height when spanning a table
     let reservedTopPx = 0;
     let repeatingHeaderIndex: number | undefined;
-    if (slices.length > 0 && repeatTableHeaders && repeatingHeaders.length > 0) {
-      const matchIdx = repeatingHeaders.findIndex(
-        (th) => th.tableTop < cursor - th.headerHeight && th.tableBottom > cursor + 12,
-      );
-      if (matchIdx >= 0) {
-        const th = repeatingHeaders[matchIdx];
-        const candidateReserve = topHeaderPadPx + th.headerHeight + 4;
-        if (candidateReserve < pageHeightPx * 0.45) {
-          reservedTopPx = candidateReserve;
-          repeatingHeaderIndex = matchIdx;
+    if (slices.length > 0) {
+      reservedTopPx = topHeaderPadPx;
+      if (repeatTableHeaders && repeatingHeaders.length > 0) {
+        const matchIdx = repeatingHeaders.findIndex(
+          (th) => th.tableTop < cursor - th.headerHeight && th.tableBottom > cursor + 12,
+        );
+        if (matchIdx >= 0) {
+          const th = repeatingHeaders[matchIdx];
+          const candidateReserve = topHeaderPadPx + th.headerHeight + 4;
+          if (candidateReserve < pageHeightPx * 0.45) {
+            reservedTopPx = candidateReserve;
+            repeatingHeaderIndex = matchIdx;
+          }
         }
       }
     }
 
+    // Check if the entire remaining document (including EOF body bottom padding) fits cleanly on this page
+    const remainingLimit = Math.max(pageHeightPx * 0.45, pageHeightPx - reservedTopPx);
     const effectivePageHeight = Math.max(
       pageHeightPx * 0.45,
-      pageHeightPx - reservedTopPx - (slices.length > 0 ? bottomSafePadPx : 0),
+      pageHeightPx - reservedTopPx - bottomSafePadPx,
     );
-    let nextEnd = Math.min(totalHeightPx, cursor + effectivePageHeight);
+    const hasBreakWithinRemaining = usableBreaks.some((by) => by > cursor + 12 && by < totalHeightPx - 12);
+    const fitsEntireRemainder = !hasBreakWithinRemaining && remaining <= remainingLimit + 2;
+
+    let nextEnd = fitsEntireRemainder ? totalHeightPx : Math.min(totalHeightPx, cursor + effectivePageHeight);
     let forcedByExplicitBreak = false;
 
     // 1. Honor explicit break-before / break-after / page-break-* inside current slice
@@ -214,7 +222,7 @@ export function computeEnhancedPageSlices(opts: EnhancedPageSliceOptions): Enhan
       }
     }
 
-    // 3. Avoid slicing through break-inside: avoid cards, rows, signatures, and summary blocks
+    // 3. Avoid slicing through atomic blocks (cards, rows, totals tables, paired totals+note blocks, signatures)
     if (!forcedByExplicitBreak && nextEnd < totalHeightPx && avoidBoxes.length > 0) {
       // Pick the topmost straddling avoid box that can physically fit on a page
       const straddlers = avoidBoxes
@@ -230,7 +238,7 @@ export function computeEnhancedPageSlices(opts: EnhancedPageSliceOptions): Enhan
           }
           return false;
         })
-        .sort((a, b) => a.top - b.top);
+        .sort((a, b) => a.top - b.top || (b.bottom - b.top) - (a.bottom - a.top));
 
       if (straddlers.length > 0) {
         nextEnd = Math.floor(straddlers[0].top);

@@ -22,6 +22,7 @@ import { PX_PER_MM, resolvePageGeometry } from './geometry';
 import { extractCssBgImageOp, extractImgOp, extractSvgOps } from './mediaExtractor';
 import type {
   MissingGlyphEntry,
+  PageMarginBoxRule,
   PdfConfig,
   PdfDiagnosticItem,
   PdfGenerationResult,
@@ -98,6 +99,35 @@ interface InheritedTransform {
   matrix: [number, number, number, number, number, number];
   originX: number;
   originY: number;
+}
+
+const SUMMARY_KEYWORD_RE =
+  /\b(sub\s*total|discount|taxable|tax|gst|vat|grand\s*total|total\s*due|balance\s*due|amount\s*paid|amount\s*due|shipping|total)\b/gi;
+
+function countSummaryKeywords(text: string): number {
+  const matches = new Set<string>();
+  for (const m of text.matchAll(SUMMARY_KEYWORD_RE)) {
+    matches.add(m[1].toLowerCase().replace(/\s+/g, ' '));
+  }
+  return matches.size;
+}
+
+function isForcedBreakEl(el: Element, win: Window): boolean {
+  const cs = win.getComputedStyle(el);
+  const bb = cs.breakBefore || (cs as CSSStyleDeclaration & { pageBreakBefore?: string }).pageBreakBefore;
+  const ba = cs.breakAfter || (cs as CSSStyleDeclaration & { pageBreakAfter?: string }).pageBreakAfter;
+  return isForcedBreakValue(bb) || isForcedBreakValue(ba);
+}
+
+function hasVisibleBoxDecoration(cs: CSSStyleDeclaration): boolean {
+  const bg = parseCssColor(cs.backgroundColor);
+  if (bg && bg.a > 0.02) return true;
+  const bw =
+    (parseFloat(cs.borderTopWidth) || 0) +
+    (parseFloat(cs.borderRightWidth) || 0) +
+    (parseFloat(cs.borderBottomWidth) || 0) +
+    (parseFloat(cs.borderLeftWidth) || 0);
+  return bw >= 0.5;
 }
 
 /**
@@ -299,10 +329,102 @@ async function extractVectorScene(
       if (unRect.width > 0.25 && unRect.height > 0.25) {
         localBox = { x: unRect.left, y: unRect.top, w: unRect.width, h: unRect.height };
         const origin2 = parseTransformOriginPx(cs, localBox.w, localBox.h);
+        let adjustedMatrix: [number, number, number, number, number, number] = [...rawMatrix];
+        const originX = localBox.x + origin2.ox;
+        const originY = localBox.y + origin2.oy;
+
+        // Clamp transformed elements (e.g. rotated watermarks or SVG watermarks) within printable/page
+        // bounds across all page sizes (A4, A5, Letter, etc.) without distorting rotation or opacity.
+        const rotPts = computeTransformedQuad(
+          localBox.x,
+          localBox.y,
+          localBox.w,
+          localBox.h,
+          origin2.ox,
+          origin2.oy,
+          adjustedMatrix,
+        );
+        const rotMinX = Math.min(...rotPts.map((p) => p.x));
+        const rotMaxX = Math.max(...rotPts.map((p) => p.x));
+        const rotMinY = Math.min(...rotPts.map((p) => p.y));
+        const rotMaxY = Math.max(...rotPts.map((p) => p.y));
+        const rotW = Math.max(1, rotMaxX - rotMinX);
+        const rotH = Math.max(1, rotMaxY - rotMinY);
+        const isWatermarkLike =
+          el.classList.contains('watermark') ||
+          /watermark/i.test(el.id || '') ||
+          (nextIsFixed && (el.textContent || '').trim().length <= 48 && localOpacity < 0.8);
+        const targetLeft = isWatermarkLike || nextIsFixed ? Math.max(12, Math.min(printableLeftPx, 24)) : printableLeftPx;
+        const targetRight = isWatermarkLike || nextIsFixed ? Math.min(pageWidthPx - 12, Math.max(printableRightPx, pageWidthPx - 24)) : printableRightPx;
+        const availW = Math.max(40, targetRight - targetLeft);
+        const horizontalClip = rotMinX < targetLeft - 1 || rotMaxX > targetRight + 1;
+        const verticalClipFixed = nextIsFixed && (rotMinY < 12 || rotMaxY > pageHeightPx - 12);
+
+        if (horizontalClip || verticalClipFixed) {
+          const sx = rotW > availW ? Math.min(1, (availW - 8) / rotW) : 1;
+          const sy = verticalClipFixed && rotH > pageHeightPx - 24 ? Math.min(1, (pageHeightPx - 24) / rotH) : 1;
+          const fitScale = Math.max(0.32, Math.min(sx, sy));
+          if (fitScale < 0.99) {
+            adjustedMatrix = [
+              adjustedMatrix[0] * fitScale,
+              adjustedMatrix[1] * fitScale,
+              adjustedMatrix[2] * fitScale,
+              adjustedMatrix[3] * fitScale,
+              adjustedMatrix[4],
+              adjustedMatrix[5],
+            ];
+            issues.push({
+              severity: 'warning',
+              category: isWatermarkLike ? 'watermark' : 'overflow',
+              pageNumber: Math.max(1, Math.floor(rect.top / pageHeightPx) + 1),
+              message: `Transformed <${tag}> scaled to ${Math.round(fitScale * 100)}% to stay within page boundaries.`,
+            });
+          } else {
+            // Fits in width/height — nudge horizontally so rotated corners never clip on either edge
+            const postPts = computeTransformedQuad(
+              localBox.x,
+              localBox.y,
+              localBox.w,
+              localBox.h,
+              origin2.ox,
+              origin2.oy,
+              adjustedMatrix,
+            );
+            const pMinX = Math.min(...postPts.map((p) => p.x));
+            const pMaxX = Math.max(...postPts.map((p) => p.x));
+            let shiftX = 0;
+            if (pMinX < targetLeft) shiftX = targetLeft - pMinX;
+            else if (pMaxX > targetRight) shiftX = targetRight - pMaxX;
+            if (Math.abs(shiftX) > 1) {
+              adjustedMatrix[4] += shiftX;
+            }
+          }
+          // For fixed vertical overshoot that still fits inside page height, nudge vertically inside page bounds
+          if (verticalClipFixed) {
+            const postPtsY = computeTransformedQuad(
+              localBox.x,
+              localBox.y,
+              localBox.w,
+              localBox.h,
+              origin2.ox,
+              origin2.oy,
+              adjustedMatrix,
+            );
+            const pMinY = Math.min(...postPtsY.map((p) => p.y));
+            const pMaxY = Math.max(...postPtsY.map((p) => p.y));
+            let shiftY = 0;
+            if (pMinY < 12) shiftY = 12 - pMinY;
+            else if (pMaxY > pageHeightPx - 12) shiftY = pageHeightPx - 12 - pMaxY;
+            if (Math.abs(shiftY) > 1) {
+              adjustedMatrix[5] += shiftY;
+            }
+          }
+        }
+
         ownTransform = {
-          matrix: rawMatrix,
-          originX: localBox.x + origin2.ox,
-          originY: localBox.y + origin2.oy,
+          matrix: adjustedMatrix,
+          originX,
+          originY,
         };
       }
     }
@@ -403,17 +525,90 @@ async function extractVectorScene(
       const isThead = tag === 'thead';
       const isTr = tag === 'tr';
 
-      // Track atomic elements that must not be sliced across page breaks (cards, rows, signatures, summary blocks)
+      // Track atomic elements that must not be sliced across page breaks (rows, cards, summaries, signatures, watermarks)
       const breakInsideVal =
         cs.breakInside || (cs as CSSStyleDeclaration & { pageBreakInside?: string }).pageBreakInside;
-      if (
-        !nextIsFixed &&
-        (isTr ||
-          el.classList.contains('pagelock-avoid-break') ||
-          isAvoidBreakValue(breakInsideVal))
-      ) {
+      const explicitAvoid = el.classList.contains('pagelock-avoid-break') || isAvoidBreakValue(breakInsideVal);
+      if (!nextIsFixed && (isTr || explicitAvoid)) {
         const box = el.getBoundingClientRect();
         if (box.height > 4) {
+          avoidBoxes.push({ top: box.top, bottom: box.bottom });
+        }
+      }
+
+      // Auto-protect compact financial/summary tables and pair with immediately following note/payment instructions
+      if (!nextIsFixed && isTable) {
+        const tBox = el.getBoundingClientRect();
+        const rows = Array.from(el.querySelectorAll('tr'));
+        const hasThead = Boolean(el.querySelector('thead'));
+        const kwCount = countSummaryKeywords(el.textContent || '');
+        const isCompactSummaryTable =
+          tBox.height > 4 &&
+          tBox.height < pageHeightPx * 0.45 &&
+          rows.length > 0 &&
+          ((!hasThead && rows.length <= 10) || (kwCount >= 2 && rows.length <= 12));
+
+        if (isCompactSummaryTable) {
+          avoidBoxes.push({ top: tBox.top, bottom: tBox.bottom });
+
+          // Pair with immediate compact non-heading sibling (e.g. Payment Instructions / remittance note)
+          let groupBottom = tBox.bottom;
+          const sib1 = el.nextElementSibling;
+          if (sib1 && !isForcedBreakEl(sib1, win)) {
+            const s1Tag = sib1.tagName.toLowerCase();
+            const s1Box = sib1.getBoundingClientRect();
+            const s1Gap = s1Box.top - groupBottom;
+            const isMajorHeading = s1Tag === 'h1' || s1Tag === 'h2';
+            const isDataTable = s1Tag === 'table' && Boolean(sib1.querySelector('thead'));
+            if (
+              !isMajorHeading &&
+              !isDataTable &&
+              s1Box.height > 8 &&
+              s1Box.height < pageHeightPx * 0.28 &&
+              s1Gap >= -4 &&
+              s1Gap <= 64 &&
+              s1Box.bottom - tBox.top < pageHeightPx * 0.62
+            ) {
+              groupBottom = Math.max(groupBottom, s1Box.bottom);
+              avoidBoxes.push({ top: tBox.top, bottom: groupBottom });
+
+              // Keep compact trailing footer glued to the paired totals + payment instructions block when it fits
+              const sib2 = sib1.nextElementSibling;
+              if (sib2 && !isForcedBreakEl(sib2, win)) {
+                const s2Tag = sib2.tagName.toLowerCase();
+                const s2Box = sib2.getBoundingClientRect();
+                const s2Gap = s2Box.top - groupBottom;
+                const isFooterLike = s2Tag === 'footer' || sib2.classList.contains('footer');
+                if (
+                  isFooterLike &&
+                  s2Box.height > 4 &&
+                  s2Box.height < 85 &&
+                  s2Gap >= -4 &&
+                  s2Gap <= 72 &&
+                  s2Box.bottom - tBox.top < pageHeightPx * 0.68
+                ) {
+                  groupBottom = Math.max(groupBottom, s2Box.bottom);
+                  avoidBoxes.push({ top: tBox.top, bottom: groupBottom });
+                }
+              }
+            }
+          }
+        }
+      }
+
+      // Auto-protect compact decorated callouts/cards/notes/signatures/footers and rotated watermarks
+      if (!nextIsFixed && !explicitAvoid && !isTable && !isTr && el !== doc.body) {
+        const isFooterEl = tag === 'footer' || el.classList.contains('footer');
+        const isSignatureRow = el.classList.contains('signature') || el.classList.contains('signatures');
+        const isCompactDecoratedBox =
+          (tag === 'div' || tag === 'section' || tag === 'aside' || tag === 'article' || tag === 'blockquote' || tag === 'figure' || isFooterEl) &&
+          (isFooterEl || isSignatureRow || hasVisibleBoxDecoration(cs)) &&
+          rect.height > 12 &&
+          rect.height < pageHeightPx * 0.30 &&
+          !el.querySelector('table thead');
+        const isCompactWatermark = Boolean(ownTransform && rect.height > 12 && rect.height < pageHeightPx * 0.40);
+        if (isCompactDecoratedBox || isCompactWatermark) {
+          const box = el.getBoundingClientRect();
           avoidBoxes.push({ top: box.top, bottom: box.bottom });
         }
       }
@@ -662,12 +857,25 @@ async function extractVectorScene(
   }
 
   const bodyRect = doc.body.getBoundingClientRect();
-  const totalHeight = Math.max(
+  const bodyPadBForHeight = parseFloat(bodyCs.paddingBottom) || 0;
+  let lastFlowBottom = 0;
+  for (const child of Array.from(doc.body.children)) {
+    const ccs = win.getComputedStyle(child);
+    if (ccs.position === 'fixed' || ccs.display === 'none' || ccs.visibility === 'hidden') continue;
+    const cb = child.getBoundingClientRect().bottom;
+    if (cb > lastFlowBottom) lastFlowBottom = cb;
+  }
+  const rawTotalHeight = Math.max(
     doc.documentElement.scrollHeight || 0,
     doc.body.scrollHeight || 0,
     bodyRect.height || 0,
     pageHeightPx,
   );
+  // Trim empty trailing @page body padding-bottom from scene height (actual bottom margin is enforced by the slicer)
+  const totalHeight =
+    bodyPadBForHeight > 0 && lastFlowBottom > 0 && lastFlowBottom + 4 < rawTotalHeight
+      ? Math.max(pageHeightPx, Math.min(rawTotalHeight, Math.ceil(lastFlowBottom + 2)))
+      : rawTotalHeight;
 
   // Check root horizontal scroll overflow (e.g. wide unbreakable URL or table exceeding page width)
   const docScrollWidth = Math.max(doc.documentElement.scrollWidth || 0, doc.body.scrollWidth || 0);
@@ -949,9 +1157,15 @@ async function extractTextNodeLines(
  * Renders ANY custom HTML + CSS into a crisp, standards-compliant VECTOR PDF 1.4 binary
  * using zero external dependencies.
  */
+export interface VectorRenderOptions {
+  /** Dynamic CSS @page margin boxes (or opt-in Studio chrome) stamped per page with real page/totalPages counters. */
+  pageMarginBoxes?: PageMarginBoxRule[];
+}
+
 export async function renderHtmlToVectorPdf(
   htmlDoc: string,
   config: PdfConfig,
+  options?: VectorRenderOptions,
 ): Promise<PdfGenerationResult> {
   if (typeof window === 'undefined' || typeof document === 'undefined') {
     throw new PdfEnvironmentError('DOM-to-vector PDF rendering requires a browser DOM.');
@@ -1067,6 +1281,9 @@ export async function renderHtmlToVectorPdf(
       webFontsLoaded,
       failedWebFonts,
     );
+    if (options?.pageMarginBoxes && options.pageMarginBoxes.length > 0) {
+      scene.pageMarginBoxes = options.pageMarginBoxes;
+    }
     const durationMs = performance.now() - startedAt;
     return buildVectorPdfBinary(scene, geometry, config, durationMs);
   } catch (err) {

@@ -427,6 +427,61 @@ function parseDashArray(raw: string | null | undefined, strokeScale: number): nu
 }
 
 /**
+ * Computes exact SVG viewBox -> box coordinate scale & offset honoring
+ * preserveAspectRatio alignment (xMin/xMid/xMax, yMin/yMid/yMax) and meet/slice/none.
+ */
+export function computeSvgViewBoxTransform(
+  boxX: number,
+  boxY: number,
+  boxW: number,
+  boxH: number,
+  vbX: number,
+  vbY: number,
+  vbW: number,
+  vbH: number,
+  preserveAspectRatio: string | null | undefined,
+): { sx: number; sy: number; ox: number; oy: number } {
+  const safeVbW = vbW > 0 ? vbW : Math.max(1, boxW);
+  const safeVbH = vbH > 0 ? vbH : Math.max(1, boxH);
+  const scaleX = boxW / safeVbW;
+  const scaleY = boxH / safeVbH;
+  const raw = (preserveAspectRatio ?? 'xMidYMid meet').trim();
+  const tokens = raw.split(/\s+/);
+  const align = tokens[0] || 'xMidYMid';
+  const mode = tokens[1] === 'slice' ? 'slice' : 'meet';
+
+  if (align === 'none') {
+    return {
+      sx: scaleX,
+      sy: scaleY,
+      ox: boxX - vbX * scaleX,
+      oy: boxY - vbY * scaleY,
+    };
+  }
+
+  const uniformScale = mode === 'slice' ? Math.max(scaleX, scaleY) : Math.min(scaleX, scaleY);
+  const drawnW = safeVbW * uniformScale;
+  const drawnH = safeVbH * uniformScale;
+  const extraX = boxW - drawnW;
+  const extraY = boxH - drawnH;
+
+  let alignOffsetX = extraX / 2;
+  if (align.startsWith('xMin')) alignOffsetX = 0;
+  else if (align.startsWith('xMax')) alignOffsetX = extraX;
+
+  let alignOffsetY = extraY / 2;
+  if (align.endsWith('YMin')) alignOffsetY = 0;
+  else if (align.endsWith('YMax')) alignOffsetY = extraY;
+
+  return {
+    sx: uniformScale,
+    sy: uniformScale,
+    ox: boxX + alignOffsetX - vbX * uniformScale,
+    oy: boxY + alignOffsetY - vbY * uniformScale,
+  };
+}
+
+/**
  * Extracts inline <svg> as pure native PDF vector paths when possible,
  * or falls back to a crisp transparent FlateDecode/SMask raster XObject if
  * complex gradients/filters/masks/<text> exist. Always clips to SVG bounds.
@@ -494,14 +549,17 @@ export async function extractSvgOps(
     }
   }
 
-  const scaleX = box.w / vbW;
-  const scaleY = box.h / vbH;
-  const preserve = svgEl.getAttribute('preserveAspectRatio') ?? 'xMidYMid meet';
-  const uniform = !preserve.includes('none');
-  const sx = uniform ? Math.min(scaleX, scaleY) : scaleX;
-  const sy = uniform ? Math.min(scaleX, scaleY) : scaleY;
-  const ox = box.x + (box.w - vbW * sx) / 2 - vbX * sx;
-  const oy = box.y + (box.h - vbH * sy) / 2 - vbY * sy;
+  const { sx, sy, ox, oy } = computeSvgViewBoxTransform(
+    box.x,
+    box.y,
+    box.w,
+    box.h,
+    vbX,
+    vbY,
+    vbW,
+    vbH,
+    svgEl.getAttribute('preserveAspectRatio'),
+  );
 
   const baseSvgMatrix = typeof DOMMatrix === 'function' ? new DOMMatrix([sx, 0, 0, sy, ox, oy]) : null;
   const rootScreenCtm = (() => {
@@ -640,12 +698,22 @@ async function rasterizeSvgToImageOp(
   try {
     const clone = svgEl.cloneNode(true) as SVGSVGElement;
     if (!clone.getAttribute('xmlns')) clone.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
-    // Force explicit pixel dimensions & remove CSS transform on the standalone clone so nothing clips or shifts
-    clone.setAttribute('width', String(Math.max(1, Math.round(box.w))));
-    clone.setAttribute('height', String(Math.max(1, Math.round(box.h))));
+    // Force exact floating-point pixel dimensions & block display so inline baseline descenders
+    // and integer rounding drift never distort chart proportions or add spurious whitespace
+    const exactW = Math.max(1, box.w);
+    const exactH = Math.max(1, box.h);
+    clone.setAttribute('width', exactW.toFixed(2));
+    clone.setAttribute('height', exactH.toFixed(2));
+    if (!clone.getAttribute('preserveAspectRatio') && clone.getAttribute('viewBox')) {
+      clone.setAttribute('preserveAspectRatio', 'xMidYMid meet');
+    }
+    clone.style.display = 'block';
+    clone.style.verticalAlign = 'top';
     clone.style.transform = 'none';
     clone.style.opacity = '1';
     clone.style.margin = '0';
+    clone.style.width = `${exactW.toFixed(2)}px`;
+    clone.style.height = `${exactH.toFixed(2)}px`;
     // Inline computed font family/color so <text> inside standalone SVG matches page rendering
     if (!clone.style.fontFamily) {
       clone.style.fontFamily =
@@ -662,10 +730,11 @@ async function rasterizeSvgToImageOp(
         onWarning?.(`Failed to rasterize inline <svg> (${Math.round(box.w)}×${Math.round(box.h)}px).`);
         return null;
       }
-      const scale = 3;
+      // Uniform DPR scaling across both axes so wide SVGs never get clamped unevenly
+      const scale = Math.min(3, 4096 / Math.max(exactW, exactH));
       const canvas = document.createElement('canvas');
-      canvas.width = Math.max(2, Math.min(4096, Math.round(box.w * scale)));
-      canvas.height = Math.max(2, Math.min(4096, Math.round(box.h * scale)));
+      canvas.width = Math.max(2, Math.round(exactW * scale));
+      canvas.height = Math.max(2, Math.round(exactH * scale));
       const ctx = canvas.getContext('2d');
       if (!ctx) {
         onWarning?.('Canvas 2D context unavailable for inline <svg> rasterization.');

@@ -605,3 +605,420 @@ test('vectorPdfCore emits ExtGState opacity, rotated watermark Tm matrix, fixed 
   assert.deepEqual(pdf.diagnostics.pageDimensionsMm, { width: 210, height: 297 });
 });
 
+test('computeEnhancedPageSlices moves complete totals + payment instructions block intact and reserves top margin on continuation pages', async () => {
+  const { computeEnhancedPageSlices } = await import('./imagePdfWriter');
+  // Simulate Nexora-like Page 1 where items fit to y=940, totals (960..1189) straddle bottom margin limit (1047),
+  // and payment instructions (1209..1283) + footer (1318..1345) follow totals.
+  const res = computeEnhancedPageSlices({
+    totalHeightPx: 1420,
+    pageHeightPx: 1123,
+    topHeaderPadPx: 83,
+    bottomSafePadPx: 76,
+    avoidBoxes: [
+      { top: 960, bottom: 991 }, // Subtotal row
+      { top: 991, bottom: 1022 }, // Discount row
+      { top: 1022, bottom: 1054 }, // Taxable row
+      { top: 960, bottom: 1189 }, // Complete totals table
+      { top: 960, bottom: 1283 }, // Totals + Payment Instructions
+      { top: 960, bottom: 1345 }, // Totals + Payment Instructions + Footer
+    ],
+  });
+
+  assert.equal(res.slices.length, 2, 'Should produce exactly 2 balanced pages without trailing blank page');
+  assert.equal(res.slices[0].endY, 960, 'Complete totals + payment instructions must move to Page 2 without stranding Subtotal on Page 1');
+  assert.equal(res.slices[1].startY, 960);
+  assert.equal(res.slices[1].reservedTopPx, 83, 'Continuation page must reserve consistent @page top margin');
+  assert.equal(res.slices[1].endY, 1420, 'EOF body padding must not spawn a ghost Page 3');
+  assert.ok(res.preventedSplits >= 1);
+});
+
+test('vectorPdfCore exact rotated watermark bounds prevent bleeding onto previous page', async () => {
+  const { buildVectorPdfBinary } = await import('./vectorPdfCore');
+  const zeroMarginConfig = { ...DEFAULT_CONFIG, margins: { top: 0, right: 0, bottom: 0, left: 0 } };
+  const geom = resolvePageGeometry(zeroMarginConfig);
+  const dark = { r: 0.7, g: 0.7, b: 0.75, a: 1 };
+  const rad = (-15 * Math.PI) / 180;
+  const pdf = buildVectorPdfBinary(
+    {
+      widthPx: 794,
+      heightPx: 2200,
+      avoidBoxes: [],
+      explicitBreaks: [1100],
+      repeatingHeaders: [],
+      ops: [
+        {
+          kind: 'text',
+          z: 10,
+          text: 'PAGE ONE TEXT',
+          x: 60,
+          y: 120,
+          boxWidth: 160,
+          fontSizePx: 14,
+          fontKey: 'F1',
+          color: dark,
+          letterSpacingPx: 0,
+          textAlign: 'left',
+        },
+        {
+          kind: 'text',
+          z: 20,
+          text: 'TEST DOCUMENT',
+          x: 130,
+          y: 1280,
+          boxWidth: 535,
+          fontSizePx: 50,
+          fontKey: 'F2',
+          color: dark,
+          letterSpacingPx: 8,
+          textAlign: 'center',
+          transform: {
+            matrix: [Math.cos(rad), Math.sin(rad), -Math.sin(rad), Math.cos(rad), 0, 0],
+            originX: 397,
+            originY: 1260,
+          },
+        },
+      ],
+    },
+    geom,
+    zeroMarginConfig,
+    5,
+  );
+
+  const raw = new TextDecoder('latin1').decode(pdf.bytes);
+  assert.equal(pdf.pageCount, 2);
+  assert.equal(
+    (raw.match(/\(TEST DOCUMENT\) Tj/g) ?? []).length,
+    1,
+    'Flow rotated watermark on Page 2 must render ONLY on Page 2 (no bleed onto Page 1)',
+  );
+});
+
+test('customHtml parses nested @page margin boxes with counter(page)/counter(pages) and stamps dynamic page counts without mutating static HTML text', async () => {
+  const { analyzeCustomHtml, detectEmbeddedPageRule } = await import('./customHtml');
+  const { buildVectorPdfBinary, evaluatePageMarginContent } = await import('./vectorPdfCore');
+
+  const html = `<!doctype html>
+<html>
+<head>
+  <style>
+    @page {
+      size: A4;
+      margin: 22mm 16mm 20mm;
+      @bottom-center {
+        content: "Page " counter(page) " of " counter(pages);
+        font-size: 9px;
+        color: #7b8493;
+      }
+      @top-right {
+        content: "Ref " counter(page);
+        font-size: 8px;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div class="footer">Static Footer — Page 1</div>
+</body>
+</html>`;
+
+  const rule = detectEmbeddedPageRule(html);
+  assert.ok(rule, 'Must parse brace-balanced @page rule with nested margin boxes');
+  assert.deepEqual(rule.marginMm, { top: 22, right: 16, bottom: 20, left: 16 });
+  assert.equal(rule.marginBoxes.length, 2);
+  assert.equal(rule.marginBoxes[0].position, 'bottom-center');
+  assert.equal(rule.marginBoxes[0].contentTemplate, 'Page {page} of {pages}');
+  assert.equal(rule.marginBoxes[1].position, 'top-right');
+  assert.equal(rule.marginBoxes[1].contentTemplate, 'Ref {page}');
+  assert.equal(evaluatePageMarginContent('Page {page} of {pages}', 2, 5), 'Page 2 of 5');
+
+  const staticOnlyHtml = `<!doctype html><html><head><style>@page { size: A4; margin: 20mm; }</style></head><body><div class="footer">Demo Invoice — Page 1</div></body></html>`;
+  const staticDiags = analyzeCustomHtml(staticOnlyHtml, DEFAULT_CONFIG);
+  assert.ok(
+    staticDiags.some((d) => d.level === 'info' && d.message.includes('Static "Page N" text')),
+    'Must note static hardcoded Page N body text without rewriting it',
+  );
+  const dynamicDiags = analyzeCustomHtml(html, DEFAULT_CONFIG);
+  assert.ok(
+    dynamicDiags.some((d) => d.level === 'ok' && d.message.includes('counter(page)')),
+    'Must confirm dynamic CSS page counter support',
+  );
+
+  const geom = resolvePageGeometry({ ...DEFAULT_CONFIG, margins: { top: 22, right: 16, bottom: 20, left: 16 } });
+  const dark = { r: 0.1, g: 0.1, b: 0.15, a: 1 };
+  const pdf = buildVectorPdfBinary(
+    {
+      widthPx: 794,
+      heightPx: 2300,
+      avoidBoxes: [],
+      explicitBreaks: [800, 1600],
+      repeatingHeaders: [],
+      pageMarginBoxes: rule.marginBoxes,
+      ops: [
+        {
+          kind: 'text',
+          z: 10,
+          text: 'Static Footer — Page 1',
+          x: 60,
+          y: 1900,
+          boxWidth: 200,
+          fontSizePx: 10,
+          fontKey: 'F1',
+          color: dark,
+          letterSpacingPx: 0,
+          textAlign: 'left',
+        },
+      ],
+    },
+    geom,
+    DEFAULT_CONFIG,
+    4,
+  );
+
+  const raw = new TextDecoder('latin1').decode(pdf.bytes);
+  assert.equal(pdf.pageCount, 3);
+  assert.ok(raw.includes('(Page 1 of 3) Tj'), 'Page 1 must stamp dynamic Page 1 of 3');
+  assert.ok(raw.includes('(Page 2 of 3) Tj'), 'Page 2 must stamp dynamic Page 2 of 3');
+  assert.ok(raw.includes('(Page 3 of 3) Tj'), 'Page 3 must stamp dynamic Page 3 of 3');
+  assert.ok(raw.includes('(Ref 1) Tj') && raw.includes('(Ref 3) Tj'), 'Top-right counter must increment per page');
+  assert.ok(raw.includes('(Static Footer \\227 Page 1) Tj'), 'Static HTML body text must remain verbatim and unrewritten');
+});
+
+test('computeSvgViewBoxTransform preserves original chart proportions and alignment across meet/slice/none', async () => {
+  const { computeSvgViewBoxTransform } = await import('./mediaExtractor');
+
+  const meet = computeSvgViewBoxTransform(60, 200, 673, 120, 0, 0, 700, 120, null);
+  assert.equal(meet.sx, meet.sy, 'meet mode must keep uniform X/Y scaling');
+  assert.ok(Math.abs(meet.sx - 673 / 700) < 1e-6);
+  assert.ok(meet.oy > 200, 'meet mode must center vertically without distortion');
+
+  const topLeft = computeSvgViewBoxTransform(0, 0, 200, 200, 0, 0, 200, 100, 'xMinYMin meet');
+  assert.equal(topLeft.sx, 1);
+  assert.equal(topLeft.ox, 0);
+  assert.equal(topLeft.oy, 0);
+
+  const slice = computeSvgViewBoxTransform(0, 0, 200, 200, 0, 0, 400, 200, 'xMidYMid slice');
+  assert.equal(slice.sx, 1);
+  assert.equal(slice.sy, 1);
+  assert.equal(slice.ox, -100);
+
+  const none = computeSvgViewBoxTransform(10, 20, 400, 100, 0, 0, 200, 100, 'none');
+  assert.equal(none.sx, 2);
+  assert.equal(none.sy, 1);
+  assert.equal(none.ox, 10);
+  assert.equal(none.oy, 20);
+});
+
+test('measurePdfTextWidth and vectorPdfCore preserve uniform letter-spacing without distorting spaced logo spans (NEX + ORA)', async () => {
+  const { buildVectorPdfBinary, measurePdfTextWidth } = await import('./vectorPdfCore');
+
+  const inkW = measurePdfTextWidth('NEX', 'F2', 20.25, 1.5, false);
+  const advW = measurePdfTextWidth('NEX', 'F2', 20.25, 1.5, true);
+  assert.ok(Math.abs(advW - inkW - 1.5) < 1e-6, 'Advance width must equal ink width plus one trailing Tc');
+
+  const geom = resolvePageGeometry(DEFAULT_CONFIG);
+  const navy = { r: 0.15, g: 0.24, b: 0.46, a: 1 };
+  const amber = { r: 0.95, g: 0.61, b: 0.07, a: 1 };
+  const pdf = buildVectorPdfBinary(
+    {
+      widthPx: 794,
+      heightPx: 1123,
+      avoidBoxes: [],
+      repeatingHeaders: [],
+      ops: [
+        {
+          kind: 'text',
+          z: 10,
+          text: 'NEX',
+          x: 60,
+          y: 100,
+          boxWidth: 57,
+          fontSizePx: 27,
+          fontKey: 'F2',
+          color: navy,
+          letterSpacingPx: 2,
+          textAlign: 'left',
+        },
+        {
+          kind: 'text',
+          z: 11,
+          text: 'ORA',
+          x: 120,
+          y: 100,
+          boxWidth: 62,
+          fontSizePx: 27,
+          fontKey: 'F2',
+          color: amber,
+          letterSpacingPx: 2,
+          textAlign: 'left',
+        },
+      ],
+    },
+    geom,
+    DEFAULT_CONFIG,
+    3,
+  );
+
+  const raw = new TextDecoder('latin1').decode(pdf.bytes);
+  assert.ok(raw.includes('1.5 Tc'), 'Must emit exact 1.5pt Tc operator for 2px CSS letter-spacing');
+  assert.ok(!raw.includes(' Tz'), 'Spaced logo spans within tolerance must stay at neutral Tz=100 for consistent tracking');
+});
+
+test('snapAdjacentInlineTextRuns eliminates phantom gaps across wider display fonts without merging spaced words or separate cells', async () => {
+  const { snapAdjacentInlineTextRuns, measurePdfTextWidth } = await import('./vectorPdfCore');
+  const navy = { r: 0.15, g: 0.24, b: 0.46, a: 1 };
+  const amber = { r: 0.95, g: 0.61, b: 0.07, a: 1 };
+
+  const nexAdv = measurePdfTextWidth('NEX', 'F2', 27, 2, true);
+  const oraAdv = measurePdfTextWidth('ORA', 'F2', 27, 2, true);
+
+  // Simulate a browser font wider than Type1 Helvetica-Bold by ~7px on "NEX" and ~5px on "ORA"
+  const domNexW = nexAdv + 7;
+  const domOraW = oraAdv + 5;
+  const ops = [
+    {
+      kind: 'text' as const,
+      z: 10,
+      text: 'NEX',
+      x: 60,
+      y: 100,
+      boxWidth: domNexW,
+      fontSizePx: 27,
+      fontKey: 'F2' as const,
+      color: navy,
+      letterSpacingPx: 2,
+      textAlign: 'left' as const,
+      containerLeftPx: 50,
+      containerRightPx: 400,
+    },
+    {
+      kind: 'text' as const,
+      z: 11,
+      text: 'ORA',
+      x: 60 + domNexW,
+      y: 100,
+      boxWidth: domOraW,
+      fontSizePx: 27,
+      fontKey: 'F2' as const,
+      color: amber,
+      letterSpacingPx: 2,
+      textAlign: 'left' as const,
+      containerLeftPx: 50,
+      containerRightPx: 400,
+    },
+    {
+      kind: 'text' as const,
+      z: 12,
+      text: '!',
+      x: 60 + domNexW + domOraW,
+      y: 100,
+      boxWidth: 10,
+      fontSizePx: 27,
+      fontKey: 'F2' as const,
+      color: navy,
+      letterSpacingPx: 2,
+      textAlign: 'left' as const,
+      containerLeftPx: 50,
+      containerRightPx: 400,
+    },
+    // Separate table cell at the same Y — must NOT snap to preceding run
+    {
+      kind: 'text' as const,
+      z: 13,
+      text: 'COL2',
+      x: 60 + domNexW + domOraW + 10,
+      y: 100,
+      boxWidth: 50,
+      fontSizePx: 27,
+      fontKey: 'F2' as const,
+      color: navy,
+      letterSpacingPx: 0,
+      textAlign: 'left' as const,
+      containerLeftPx: 250,
+      containerRightPx: 500,
+    },
+    // Spaced sibling word — must NOT snap
+    {
+      kind: 'text' as const,
+      z: 14,
+      text: 'INC',
+      x: 60 + domNexW + domOraW + 10 + 18,
+      y: 100,
+      boxWidth: 40,
+      fontSizePx: 27,
+      fontKey: 'F2' as const,
+      color: navy,
+      letterSpacingPx: 0,
+      textAlign: 'left' as const,
+      containerLeftPx: 50,
+      containerRightPx: 400,
+    },
+  ];
+
+  const col2OrigX = ops[3].x;
+  const incOrigX = ops[4].x;
+  snapAdjacentInlineTextRuns(ops);
+
+  assert.ok(Math.abs(ops[1].x - (ops[0].x + nexAdv)) < 1e-6, 'ORA must snap directly after NEX advance width');
+  assert.ok(Math.abs(ops[2].x - (ops[1].x + oraAdv)) < 1e-6, 'Third chained span (!) must snap after snapped ORA without drift');
+  assert.equal(ops[3].x, col2OrigX, 'Separate cell container must not be snapped');
+  assert.equal(ops[4].x, incOrigX, 'Spaced word must not be snapped');
+});
+
+test('continuation page expands text clip minimally for straddling lines without relaxing strict rect clip', async () => {
+  const { buildVectorPdfBinary } = await import('./vectorPdfCore');
+  const geom = resolvePageGeometry({ ...DEFAULT_CONFIG, margins: { top: 18, right: 16, bottom: 18, left: 16 } });
+  const scalePxToPt = geom.widthPt / 794;
+  const pageHeightPx = geom.heightPt / scalePxToPt;
+  const topPadPx = (18 * (72 / 25.4)) / scalePxToPt;
+  const bottomPadPx = (18 * (72 / 25.4)) / scalePxToPt;
+  const firstSliceEnd = pageHeightPx - bottomPadPx;
+
+  // Place a text line whose top sits 4px above slice.startY on Page 2, while its midY falls on Page 2
+  const straddleY = firstSliceEnd + 7;
+  const pdf = buildVectorPdfBinary(
+    {
+      widthPx: 794,
+      heightPx: Math.ceil(pageHeightPx * 1.4),
+      avoidBoxes: [],
+      repeatingHeaders: [],
+      ops: [
+        {
+          kind: 'rect',
+          z: 1,
+          x: 40,
+          y: firstSliceEnd - 4,
+          w: 700,
+          h: 30,
+          fill: { r: 0.94, g: 0.95, b: 0.97, a: 1 },
+          radii: { tl: 0, tr: 0, br: 0, bl: 0 },
+        },
+        {
+          kind: 'text',
+          z: 2,
+          text: 'Continuation top line with ascenders bdhklt',
+          x: 50,
+          y: straddleY,
+          boxWidth: 320,
+          fontSizePx: 11,
+          fontKey: 'F1',
+          color: { r: 0.1, g: 0.1, b: 0.1, a: 1 },
+          letterSpacingPx: 0,
+          textAlign: 'left',
+        },
+      ],
+    },
+    geom,
+    DEFAULT_CONFIG,
+    2,
+  );
+
+  const raw = new TextDecoder('latin1').decode(pdf.bytes);
+  const clipMatches = [...raw.matchAll(/0 ([\d.]+) [\d.]+ ([\d.]+) re W n/g)];
+  const strictTopPt = geom.heightPt - topPadPx * scalePxToPt;
+  const strictClip = clipMatches.find((m) => Math.abs(Number(m[1]) + Number(m[2]) - strictTopPt) < 0.25);
+  const textClip = clipMatches.find((m) => Number(m[1]) + Number(m[2]) > strictTopPt + 0.5 && Number(m[1]) + Number(m[2]) < geom.heightPt - 1);
+  assert.ok(strictClip, 'Page 2 must preserve strict clipTopY for non-text rect ops');
+  assert.ok(textClip, 'Page 2 must emit minimally expanded text clip so top ascenders are not shaved');
+});
+
+

@@ -219,6 +219,27 @@ export interface PaginationDiagnostics {
   mediaWarnings?: string[];
 }
 
+export type PageMarginBoxPosition =
+  | 'top-left'
+  | 'top-center'
+  | 'top-right'
+  | 'bottom-left'
+  | 'bottom-center'
+  | 'bottom-right';
+
+export interface PageMarginBoxRule {
+  position: PageMarginBoxPosition;
+  /** Content template preserving literal text plus {page}/{pages} placeholders (parsed from CSS counter(page)/counter(pages)). */
+  contentTemplate: string;
+  fontSizePx?: number;
+  fontWeight?: number;
+  fontFamily?: string;
+  color?: string;
+  borderRule?: boolean;
+  /** When true, skips rendering this margin box on page 1 (e.g. showOnFirstPage: false). */
+  skipFirstPage?: boolean;
+}
+
 export interface PaginationResult {
   geometry: ResolvedPageGeometry;
   pages: PaginatedPage[];

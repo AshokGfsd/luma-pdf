@@ -15,6 +15,7 @@ import { computeEnhancedPageSlices, type PageSlice } from './imagePdfWriter';
 import type {
   FontDiagnostics,
   MissingGlyphEntry,
+  PageMarginBoxRule,
   PdfConfig,
   PdfDiagnosticItem,
   PdfGenerationResult,
@@ -183,6 +184,8 @@ export interface VectorScene {
   explicitBreaks?: number[];
   headingBoxes?: Array<{ top: number; bottom: number; nextTop?: number }>;
   repeatingHeaders: RepeatingTableHeader[];
+  /** Dynamic CSS @page margin boxes (or opt-in Studio header/footer templates) stamped per page with real pageNumber/totalPages. */
+  pageMarginBoxes?: PageMarginBoxRule[];
   diagnostics?: VectorSceneDiagnostics;
 }
 
@@ -240,6 +243,7 @@ export function measurePdfTextWidth(
   fontKey: PdfBaseFontKey,
   fontSize: number,
   letterSpacing = 0,
+  includeTrailingSpacing = false,
 ): number {
   if (!text) return 0;
   const isMono = fontKey === 'F7' || fontKey === 'F8';
@@ -272,8 +276,114 @@ export function measurePdfTextWidth(
     }
   }
 
-  const spacing = charCount > 1 ? letterSpacing * (charCount - 1) : 0;
+  const gapCount = includeTrailingSpacing ? charCount : Math.max(0, charCount - 1);
+  const spacing = gapCount * letterSpacing;
   return (totalEm / 1000) * fontSize + spacing;
+}
+
+/**
+ * Evaluates a dynamic @page margin-box content template with real page & total-page counters.
+ * Never mutates static HTML body text.
+ */
+export function evaluatePageMarginContent(
+  template: string,
+  pageNumber: number,
+  totalPages: number,
+): string {
+  return template
+    .replace(/\{page\}/gi, String(pageNumber))
+    .replace(/\{pages\}|\{totalPages\}/gi, String(totalPages));
+}
+
+/**
+ * Eliminates phantom font-metric gaps (e.g. `NEX ORA` instead of `NEXORA`) when adjacent
+ * inline text spans share a baseline with no whitespace between them (like `NEX<span>ORA</span>`).
+ * When a browser renders a bold/display web font wider than PDF Type1 Helvetica-Bold,
+ * each span's independent DOM `left` offset pushes the following span right.
+ * Chaining touching left-aligned sibling runs via exact PDF advance width (including `Tc`)
+ * keeps tracking uniform across all operating systems and PDF viewers.
+ */
+export function snapAdjacentInlineTextRuns(ops: VectorOp[]): void {
+  const textOps = ops.filter(
+    (o): o is VectorTextOp =>
+      o.kind === 'text' &&
+      !o.transform &&
+      o.textAlign === 'left' &&
+      o.text.length > 0 &&
+      o.fontSizePx > 0,
+  );
+  if (textOps.length < 2) return;
+
+  // Group candidate runs by container + clipRect + approximate baseline row
+  const sorted = [...textOps].sort((a, b) => a.y - b.y || a.x - b.x);
+  const origLeft = new Map<VectorTextOp, number>();
+  const origRight = new Map<VectorTextOp, number>();
+  for (const op of sorted) {
+    origLeft.set(op, op.x);
+    origRight.set(op, op.x + op.boxWidth);
+  }
+  const sameClip = (a?: ClipRectPx, b?: ClipRectPx) => {
+    if (!a && !b) return true;
+    if (!a || !b) return false;
+    return (
+      Math.abs(a.x - b.x) < 1 &&
+      Math.abs(a.y - b.y) < 1 &&
+      Math.abs(a.w - b.w) < 1 &&
+      Math.abs(a.h - b.h) < 1
+    );
+  };
+
+  for (let i = 0; i < sorted.length; i++) {
+    const prev = sorted[i];
+    if (!prev.text || prev.text.endsWith(' ')) continue;
+    const prevDomRight = origRight.get(prev)!;
+    const prevAdvPx = measurePdfTextWidth(
+      prev.text,
+      prev.fontKey,
+      prev.fontSizePx,
+      prev.letterSpacingPx,
+      true,
+    );
+
+    // Search forward on the same line for the immediately touching sibling span
+    for (let j = i + 1; j < sorted.length; j++) {
+      const cur = sorted[j];
+      const tolY = Math.min(prev.fontSizePx, cur.fontSizePx) * 0.25;
+      if (Math.abs(cur.y - prev.y) > tolY) {
+        if (cur.y > prev.y + Math.max(prev.fontSizePx, cur.fontSizePx)) break;
+        continue;
+      }
+      if (cur.text.startsWith(' ')) continue;
+      if (!sameClip(prev.clipRect, cur.clipRect)) continue;
+      if (
+        prev.containerLeftPx !== undefined &&
+        cur.containerLeftPx !== undefined &&
+        Math.abs(prev.containerLeftPx - cur.containerLeftPx) > 1
+      ) {
+        continue;
+      }
+      if (
+        prev.containerRightPx !== undefined &&
+        cur.containerRightPx !== undefined &&
+        Math.abs(prev.containerRightPx - cur.containerRightPx) > 1
+      ) {
+        continue;
+      }
+
+      const domGap = origLeft.get(cur)! - prevDomRight;
+      // Touching inline spans in DOM have gap near 0 (within subpixel/letter-spacing rounding)
+      if (domGap >= -2.5 && domGap <= 2.0) {
+        const expectedX = prev.x + prevAdvPx;
+        const delta = cur.x - expectedX;
+        // Snap when metric drift would otherwise introduce a visible gap or collision
+        if (Math.abs(delta) > 0.25 && Math.abs(delta) < prev.fontSizePx * 0.9) {
+          cur.x = expectedX;
+        }
+        break;
+      }
+      if (domGap > 2.0) break;
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -608,9 +718,18 @@ function opVerticalBounds(op: VectorOp): { top: number; bottom: number } {
     return Number.isFinite(minY) ? { top: minY, bottom: maxY } : { top: 0, bottom: 0 };
   }
   if (op.transform) {
-    // Rotated text can sweep vertically up to its width
-    const halfSpan = Math.max(op.boxWidth, op.fontSizePx * 1.5);
-    return { top: op.transform.originY - halfSpan, bottom: op.transform.originY + halfSpan };
+    // Compute exact rotated text bounding box instead of huge ±boxWidth overestimate
+    const pts = computeTransformedQuad(
+      op.x,
+      op.y - op.fontSizePx,
+      Math.max(1, op.boxWidth),
+      Math.max(1, op.fontSizePx * 1.35),
+      op.transform.originX - op.x,
+      op.transform.originY - (op.y - op.fontSizePx),
+      op.transform.matrix,
+    );
+    const ys = pts.map((p) => p.y);
+    return { top: Math.min(...ys), bottom: Math.max(...ys) };
   }
   return { top: op.y - op.fontSizePx, bottom: op.y + op.fontSizePx * 0.35 };
 }
@@ -655,8 +774,38 @@ function renderOpsToStream(
   onTextOverflow?: (item: PdfDiagnosticItem) => void,
 ): string {
   const lines: string[] = [];
-  lines.push(`q 0 0 ${n2(pageWPt)} ${n2(pageHPt)} re W n`);
+  const strictClipNeeded = !isFixedOverlay && offsetTopPt > 0;
+  const clipTopY = pageHPt - offsetTopPt;
+  const clipH = Math.max(0, slice.height * scalePxToPt + 1);
+  const clipBottomY = Math.max(0, clipTopY - clipH);
 
+  let textTopPadPt = 0;
+  let textBottomPadPt = 0;
+  if (strictClipNeeded) {
+    for (const op of ops) {
+      if (op.kind !== 'text' || op.transform) continue;
+      const bounds = opVerticalBounds(op);
+      const midY = (bounds.top + bounds.bottom) / 2;
+      if (midY < slice.startY - 0.5 || midY >= slice.endY - 0.5) continue;
+      if (bounds.top < slice.startY) {
+        textTopPadPt = Math.max(textTopPadPt, Math.min(24, (slice.startY - bounds.top) * scalePxToPt + 1.5));
+      }
+      if (bounds.bottom > slice.endY) {
+        textBottomPadPt = Math.max(textBottomPadPt, Math.min(24, (bounds.bottom - slice.endY) * scalePxToPt + 1.5));
+      }
+    }
+  }
+  const needsTextClipToggle = strictClipNeeded && (textTopPadPt > 0 || textBottomPadPt > 0);
+  const textClipTopY = Math.min(pageHPt, clipTopY + textTopPadPt);
+  const textClipBottomY = Math.max(0, clipBottomY - textBottomPadPt);
+
+  if (strictClipNeeded && !needsTextClipToggle) {
+    lines.push(`q 0 ${n2(clipBottomY)} ${n2(pageWPt)} ${n2(clipTopY - clipBottomY)} re W n`);
+  } else {
+    lines.push(`q 0 0 ${n2(pageWPt)} ${n2(pageHPt)} re W n`);
+  }
+
+  let activeClipMode: 'none' | 'strict' | 'text' = 'none';
   let lastFill = '';
   let lastStroke = '';
   const setFill = (c: RgbColor) => {
@@ -684,14 +833,30 @@ function renderOpsToStream(
   for (const op of sorted) {
     if (!isFixedOverlay) {
       const bounds = opVerticalBounds(op);
-      if (op.kind === 'text' && !op.transform) {
+      if (op.kind === 'text') {
         const midY = (bounds.top + bounds.bottom) / 2;
         if (midY < slice.startY - 0.5 || midY >= slice.endY - 0.5) continue;
       } else if (op.kind === 'image' && !op.transform && op.h < 120) {
         const midY = (bounds.top + bounds.bottom) / 2;
         if (midY < slice.startY - 0.5 || midY >= slice.endY - 0.5) continue;
       } else {
-        if (bounds.bottom <= slice.startY + 0.5 || bounds.top >= slice.endY - 0.5) continue;
+        // Skip tiny (<1.5px) trailing border/background overlaps belonging to the preceding page
+        if (bounds.bottom <= slice.startY + 1.5 || bounds.top >= slice.endY - 0.5) continue;
+      }
+    }
+
+    if (needsTextClipToggle) {
+      const desiredMode: 'strict' | 'text' = op.kind === 'text' && !op.transform ? 'text' : 'strict';
+      if (desiredMode !== activeClipMode) {
+        if (activeClipMode !== 'none') lines.push('Q');
+        if (desiredMode === 'text') {
+          lines.push(`q 0 ${n2(textClipBottomY)} ${n2(pageWPt)} ${n2(textClipTopY - textClipBottomY)} re W n`);
+        } else {
+          lines.push(`q 0 ${n2(clipBottomY)} ${n2(pageWPt)} ${n2(clipTopY - clipBottomY)} re W n`);
+        }
+        activeClipMode = desiredMode;
+        lastFill = '';
+        lastStroke = '';
       }
     }
 
@@ -831,15 +996,23 @@ function renderOpsToStream(
         setFill(op.color);
         const fontSizePt = op.fontSizePx * scalePxToPt;
         const tcPt = op.letterSpacingPx * scalePxToPt;
-        const pdfWidthPt = measurePdfTextWidth(cleaned, op.fontKey, fontSizePt, tcPt);
+        // Measure visual ink width (without trailing Tc) so spaced logos & centered watermarks align accurately
+        const pdfInkWidthPt = measurePdfTextWidth(cleaned, op.fontKey, fontSizePt, tcPt, false);
         const boxWPt = Math.max(1, op.boxWidth * scalePxToPt);
 
-        // Lock Helvetica metrics cleanly to DOM Range box so right-aligned & narrow cells never collide or clip
+        // Lock Helvetica metrics cleanly to DOM Range box so right-aligned & narrow cells never collide or clip,
+        // while preserving neutral Tz=100 for letter-spaced display text (e.g. NEX + ORA logo spans)
+        // so adjacent inline spans keep identical stroke weight and tracking.
+        const isLetterSpaced = Math.abs(tcPt) > 0.2;
+        const nearContainerRight =
+          op.containerRightPx !== undefined &&
+          op.x * scalePxToPt + pdfInkWidthPt > op.containerRightPx * scalePxToPt + 1.5;
         let tz = 100;
-        if (boxWPt > 4 && pdfWidthPt > boxWPt * 1.005) {
-          tz = Math.max(68, (boxWPt / pdfWidthPt) * 100);
+        const tzTolerance = isLetterSpaced && !nearContainerRight ? 1.10 : 1.005;
+        if (boxWPt > 4 && pdfInkWidthPt > boxWPt * tzTolerance) {
+          tz = Math.max(68, (boxWPt / pdfInkWidthPt) * 100);
         }
-        const effectiveWPt = pdfWidthPt * (tz / 100);
+        const effectiveWPt = pdfInkWidthPt * (tz / 100);
 
         let xPt = op.x * scalePxToPt;
         if (op.textAlign === 'right') {
@@ -850,6 +1023,7 @@ function renderOpsToStream(
             xPt = Math.max(op.containerLeftPx * scalePxToPt, xPt);
           }
         } else if (op.textAlign === 'center') {
+          // Center optically on ink width (ignoring phantom trailing Tc spacing)
           xPt = (op.x + op.boxWidth / 2) * scalePxToPt - effectiveWPt / 2;
         }
 
@@ -909,6 +1083,7 @@ function renderOpsToStream(
     }
   }
 
+  if (activeClipMode !== 'none') lines.push('Q');
   lines.push('Q');
   return lines.join('\n');
 }
@@ -933,8 +1108,10 @@ export function buildVectorPdfBinary(
   const pageHPt = geometry.heightPt;
   const scalePxToPt = pageWPt / Math.max(1, scene.widthPx);
   const pageHeightPx = pageHPt / scalePxToPt;
-  const topHeaderPadPx = Math.max(0, geometry.marginMm.top * (72 / 25.4) * 0.45) / scalePxToPt;
-  const bottomSafePadPx = Math.max(0, geometry.marginMm.bottom * (72 / 25.4) * 0.35) / scalePxToPt;
+  const effectiveMarginTopMm = scene.diagnostics?.marginsMm?.top ?? geometry.marginMm.top;
+  const effectiveMarginBottomMm = scene.diagnostics?.marginsMm?.bottom ?? geometry.marginMm.bottom;
+  const topHeaderPadPx = Math.max(0, effectiveMarginTopMm * (72 / 25.4)) / scalePxToPt;
+  const bottomSafePadPx = Math.max(0, effectiveMarginBottomMm * (72 / 25.4)) / scalePxToPt;
 
   const sliceResult = computeEnhancedPageSlices({
     totalHeightPx: scene.heightPx,
@@ -960,6 +1137,14 @@ export function buildVectorPdfBinary(
     ...scene.repeatingHeaders.flatMap((th) => th.ops),
   ];
 
+  // Chain touching inline text spans (e.g. NEX<span>ORA</span>) using exact PDF advance widths
+  // so font-metric drift between browser display fonts and Type1 Helvetica never creates phantom gaps.
+  snapAdjacentInlineTextRuns(scene.ops);
+  if (scene.fixedOps && scene.fixedOps.length > 0) {
+    snapAdjacentInlineTextRuns(scene.fixedOps);
+  }
+
+  const marginBoxes = scene.pageMarginBoxes ?? [];
   const usedFonts = new Set<PdfBaseFontKey>();
   const usedOpacities = new Set<string>();
   for (const op of allOpsForRegistration) {
@@ -967,6 +1152,9 @@ export function buildVectorPdfBinary(
     if (op.opacity !== undefined && op.opacity < 0.995) {
       usedOpacities.add(quantizeOpacityKey(op.opacity));
     }
+  }
+  for (const mb of marginBoxes) {
+    usedFonts.add(resolvePdfFontKey(mb.fontFamily || 'sans-serif', mb.fontWeight ?? 400, 'normal'));
   }
   if (usedFonts.size === 0) usedFonts.add('F1');
 
@@ -1062,8 +1250,8 @@ export function buildVectorPdfBinary(
       );
     }
 
-    // 2. Main page content slice (offset down when repeating <thead> space is reserved)
-    const offsetTopPt = pageIdx > 0 && slice.repeatingHeaderIndex !== undefined ? slice.reservedTopPx * scalePxToPt : 0;
+    // 2. Main page content slice (offset down by @page top margin + repeating <thead> height on continuation pages)
+    const offsetTopPt = pageIdx > 0 ? slice.reservedTopPx * scalePxToPt : 0;
     streamParts.push(
       renderOpsToStream(
         scene.ops,
@@ -1113,6 +1301,84 @@ export function buildVectorPdfBinary(
       streamParts.push(
         renderOpsToStream(fixedFgOps, slice, scalePxToPt, pageWPt, pageHPt, 0, imageNameMap, gsNameMap, pageNumber, true),
       );
+    }
+
+    // 5. Dynamic CSS @page margin boxes (and opt-in Studio header/footer chrome) with true page / totalPages counters
+    if (marginBoxes.length > 0) {
+      const totalPages = slices.length;
+      const effectiveMarginLeftMm = scene.diagnostics?.marginsMm?.left ?? geometry.marginMm.left;
+      const effectiveMarginRightMm = scene.diagnostics?.marginsMm?.right ?? geometry.marginMm.right;
+      const mLeftPt = Math.max(12, effectiveMarginLeftMm * (72 / 25.4));
+      const mRightPt = Math.max(12, effectiveMarginRightMm * (72 / 25.4));
+      const mTopPt = Math.max(0, effectiveMarginTopMm * (72 / 25.4));
+      const mBottomPt = Math.max(0, effectiveMarginBottomMm * (72 / 25.4));
+      const mbLines: string[] = ['q'];
+      let warnedTightTop = false;
+      let warnedTightBottom = false;
+      let drewTopRule = false;
+      let drewBottomRule = false;
+
+      for (const mb of marginBoxes) {
+        if (mb.skipFirstPage && pageNumber === 1) continue;
+        const text = evaluatePageMarginContent(mb.contentTemplate, pageNumber, totalPages).trim();
+        if (!text) continue;
+
+        const isTop = mb.position.startsWith('top-');
+        if (isTop && mTopPt < 18 && !warnedTightTop && pageNumber === 1) {
+          warnedTightTop = true;
+          runtimeIssues.push({
+            severity: 'warning',
+            category: 'header-footer',
+            pageNumber,
+            message: '@page top margin box has limited vertical space; consider increasing top margin to at least 12mm.',
+          });
+        }
+        if (!isTop && mBottomPt < 18 && !warnedTightBottom && pageNumber === 1) {
+          warnedTightBottom = true;
+          runtimeIssues.push({
+            severity: 'warning',
+            category: 'header-footer',
+            pageNumber,
+            message: '@page bottom margin box has limited vertical space; consider increasing bottom margin to at least 12mm.',
+          });
+        }
+
+        const fontKey = resolvePdfFontKey(mb.fontFamily || 'sans-serif', mb.fontWeight ?? 400, 'normal');
+        const fontSizePt = Math.max(6, Math.min(18, (mb.fontSizePx ?? 10) * scalePxToPt));
+        const color = (mb.color ? parseCssColor(mb.color) : null) ?? { r: 0.44, g: 0.48, b: 0.56, a: 1 };
+        const textWPt = measurePdfTextWidth(text, fontKey, fontSizePt, 0, false);
+
+        let xPt = mLeftPt;
+        if (mb.position.endsWith('-center')) {
+          xPt = pageWPt / 2 - textWPt / 2;
+        } else if (mb.position.endsWith('-right')) {
+          xPt = pageWPt - mRightPt - textWPt;
+        }
+
+        // Center vertically inside the top or bottom @page margin band without touching flow body content
+        const baselineY = isTop
+          ? pageHPt - Math.max(12, Math.min(mTopPt * 0.58, mTopPt - 10)) - fontSizePt * 0.35
+          : Math.max(10, Math.min(mBottomPt * 0.45, mBottomPt - 12)) - fontSizePt * 0.25;
+
+        if (mb.borderRule) {
+          if (isTop && !drewTopRule && mTopPt >= 20) {
+            drewTopRule = true;
+            const ruleY = baselineY - 6;
+            mbLines.push(`0.88 0.90 0.94 rg ${n2(mLeftPt)} ${n2(ruleY)} ${n2(pageWPt - mLeftPt - mRightPt)} 0.6 re f`);
+          } else if (!isTop && !drewBottomRule && mBottomPt >= 20) {
+            drewBottomRule = true;
+            const ruleY = baselineY + fontSizePt + 3;
+            mbLines.push(`0.88 0.90 0.94 rg ${n2(mLeftPt)} ${n2(ruleY)} ${n2(pageWPt - mLeftPt - mRightPt)} 0.6 re f`);
+          }
+        }
+
+        mbLines.push(
+          `${rgbStr(color)} rg BT /${fontKey} ${n2(fontSizePt)} Tf 1 0 0 1 ${n2(xPt)} ${n2(baselineY)} Tm (${encodeWinAnsiPdfString(text)}) Tj ET`,
+        );
+      }
+
+      mbLines.push('Q');
+      if (mbLines.length > 2) streamParts.push(mbLines.join('\n'));
     }
 
     const stream = streamParts.join('\n');
