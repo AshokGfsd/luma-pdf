@@ -2,18 +2,36 @@
  * luma-pdf — Zero-Dependency Live DOM-to-Vector Scene Extractor
  *
  * Mounts arbitrary HTML + <style> into an isolated hidden same-origin iframe so the
- * browser computes exact layout (Flexbox, Grid, tables, colspan, absolute positioning,
- * skewX/rotate transforms, colors, borders, text wrapping). Then extracts pure vector
- * primitives + exact Range.getClientRects() selectable text lines and compiles them
- * into a tiny, crisp, selectable vector PDF 1.4 binary via vectorPdfCore.ts.
+ * browser computes exact layout (Flexbox, Grid, tables, colspan, absolute & fixed
+ * positioning, CSS transforms/rotations, opacity, clipping, colors, borders, wrapping).
  *
- * ZERO third-party dependencies.
+ * - Keeps WinAnsi Latin text as 100% selectable vector PDF Type1 text operators.
+ * - Routes Tamil, Hindi/Devanagari, math symbols, arrows, currency (₹ etc.), and
+ *   full-color emoji through the transparent alpha-masked high-DPI canvas fallback
+ *   so every glyph shapes accurately with zero silent blanking.
+ * - Captures position: fixed overlays (watermarks, fixed headers/footers) cleanly
+ *   relative to a single page box and stamps them on every generated page.
+ * - Preserves rotated/transformed watermarks and elements via native PDF Tm/cm
+ *   matrices and true PDF 1.4 ExtGState alpha opacity.
+ * - Collects break-before / break-after / break-inside / legacy page-break-* rules,
+ *   orphan-heading boxes, repeating <thead> groups, and rich rendering diagnostics.
  */
 
 import { PdfEnvironmentError, PdfRenderError, PdfValidationError } from './errors';
 import { PX_PER_MM, resolvePageGeometry } from './geometry';
-import type { PdfConfig, PdfGenerationResult, ResolvedPageGeometry } from './types';
 import { extractCssBgImageOp, extractImgOp, extractSvgOps } from './mediaExtractor';
+import type {
+  MissingGlyphEntry,
+  PdfConfig,
+  PdfDiagnosticItem,
+  PdfGenerationResult,
+  ResolvedPageGeometry,
+} from './types';
+import {
+  analyzeTextUnicode,
+  rasterizeUnicodeTextLine,
+  recordUnicodeDiagnostics,
+} from './unicodeSupport';
 import {
   applyTextTransform,
   buildVectorPdfBinary,
@@ -23,6 +41,7 @@ import {
   parseCssColor,
   parseCssMatrix2d,
   resolvePdfFontKey,
+  type ClipRectPx,
   type CornerRadiiPx,
   type RepeatingTableHeader,
   type RgbColor,
@@ -47,251 +66,590 @@ function parseTransformOriginPx(cs: CSSStyleDeclaration, w: number, h: number): 
   const parseOne = (val: string | undefined, size: number) => {
     if (!val) return size / 2;
     if (val.endsWith('%')) return (parseFloat(val) / 100) * size;
-    return parseFloat(val) || size / 2;
+    const n = parseFloat(val);
+    return Number.isFinite(n) ? n : size / 2;
   };
   return { ox: parseOne(parts[0], w), oy: parseOne(parts[1], h) };
 }
 
+function intersectClipRects(a?: ClipRectPx, b?: ClipRectPx): ClipRectPx | undefined {
+  if (!a) return b;
+  if (!b) return a;
+  const x1 = Math.max(a.x, b.x);
+  const y1 = Math.max(a.y, b.y);
+  const x2 = Math.min(a.x + a.w, b.x + b.w);
+  const y2 = Math.min(a.y + a.h, b.y + b.h);
+  return { x: x1, y: y1, w: Math.max(0, x2 - x1), h: Math.max(0, y2 - y1) };
+}
+
+function isForcedBreakValue(val: string | undefined): boolean {
+  if (!val) return false;
+  const v = val.toLowerCase();
+  return v === 'page' || v === 'always' || v === 'left' || v === 'right' || v === 'recto' || v === 'verso' || v === 'column';
+}
+
+function isAvoidBreakValue(val: string | undefined): boolean {
+  if (!val) return false;
+  const v = val.toLowerCase();
+  return v === 'avoid' || v === 'avoid-page' || v === 'avoid-column';
+}
+
+interface InheritedTransform {
+  matrix: [number, number, number, number, number, number];
+  originX: number;
+  originY: number;
+}
+
 /**
  * Walks an iframe's live document and extracts all visible vector shapes,
- * transformed quads, deduplicated borders, and selectable wrapped text lines.
+ * transformed quads/text/watermarks, deduplicated borders, Unicode fallback
+ * alpha-masked text runs, page-break cues, and rich diagnostics.
  */
-async function extractVectorScene(doc: Document, pageWidthPx: number, pageHeightPx: number): Promise<VectorScene> {
+async function extractVectorScene(
+  doc: Document,
+  pageWidthPx: number,
+  pageHeightPx: number,
+  geometry: ResolvedPageGeometry,
+  webFontsLoaded: string[],
+  failedWebFonts: string[],
+): Promise<VectorScene> {
   const win = doc.defaultView;
   if (!win) throw new PdfRenderError('Iframe window unavailable for layout inspection.');
 
   const ops: VectorOp[] = [];
+  const fixedOps: VectorOp[] = [];
   const rawBorderLines: VectorBorderLineOp[] = [];
+  const fixedRawBorderLines: VectorBorderLineOp[] = [];
   const avoidBoxes: Array<{ top: number; bottom: number }> = [];
+  const explicitBreaks: number[] = [];
+  const headingBoxes: Array<{ top: number; bottom: number; nextTop?: number }> = [];
   const repeatingHeaders: RepeatingTableHeader[] = [];
+
+  const issues: PdfDiagnosticItem[] = [];
+  const unsupportedCssSet = new Set<string>();
+  const mediaWarnings: string[] = [];
+  const missingGlyphMap = new Map<string, MissingGlyphEntry>();
+  const probeCanvas = doc.createElement('canvas');
+  let fallbackRasterizedRuns = 0;
+  let horizontalOverflowCount = 0;
+  let verticalClippingCount = 0;
+  let reportedOverflowEls = 0;
   let zCursor = 1;
 
   // Map table -> thead ops for repeating header stamping on continuation pages
-  const theadGroupMap = new Map<HTMLElement, { top: number; bottom: number; headerTop: number; headerHeight: number; ops: VectorOp[] }>();
+  const theadGroupMap = new Map<
+    HTMLElement,
+    { top: number; bottom: number; headerTop: number; headerHeight: number; ops: VectorOp[] }
+  >();
   const activeTheadStack: VectorOp[][] = [];
 
-  const recordOp = (op: VectorOp) => {
+  const recordOp = (op: VectorOp, isFixed: boolean) => {
+    if (isFixed) {
+      fixedOps.push(op);
+      return;
+    }
     ops.push(op);
     if (activeTheadStack.length > 0) {
       activeTheadStack[activeTheadStack.length - 1].push(op);
     }
   };
 
-  const getEffectiveOffsetBox = (el: Element): { x: number; y: number; w: number; h: number } => {
-    const r = el.getBoundingClientRect();
-    return { x: r.left, y: r.top, w: r.width, h: r.height };
+  const recordMediaWarning = (message: string, category: 'svg' | 'image' = 'image') => {
+    mediaWarnings.push(message);
+    issues.push({ severity: 'error', category, message });
   };
 
-  const walkElement = async (el: Element, effectiveBg: RgbColor, accumulatedOpacity: number, depth: number) => {
+  const noteUnsupportedCss = (label: string) => {
+    if (!unsupportedCssSet.has(label)) {
+      unsupportedCssSet.add(label);
+      issues.push({ severity: 'unsupported', category: 'css', message: label });
+    }
+  };
+
+  // Compute printable right boundary from actual body padding (which honors @page margins)
+  const bodyCs = win.getComputedStyle(doc.body);
+  const bodyPadL = parseFloat(bodyCs.paddingLeft) || 0;
+  const bodyPadR = parseFloat(bodyCs.paddingRight) || 0;
+  const printableRightPx = Math.max(120, pageWidthPx - bodyPadR);
+  const printableLeftPx = Math.max(0, bodyPadL);
+
+  const collectCssWarnings = (cs: CSSStyleDeclaration) => {
+    const backdrop = (cs as CSSStyleDeclaration & { backdropFilter?: string }).backdropFilter;
+    if (backdrop && backdrop !== 'none') {
+      noteUnsupportedCss('backdrop-filter is not supported by PDF 1.4 vector export.');
+    }
+    if (cs.mixBlendMode && cs.mixBlendMode !== 'normal') {
+      noteUnsupportedCss(`mix-blend-mode: ${cs.mixBlendMode} is composited flat in PDF vector export.`);
+    }
+    if (cs.position === 'sticky') {
+      noteUnsupportedCss('position: sticky is rendered in static flow position.');
+    }
+    if (cs.clipPath && cs.clipPath !== 'none') {
+      noteUnsupportedCss('clip-path is not applied by the vector PDF backend.');
+    }
+    if (cs.filter && cs.filter.includes('blur')) {
+      noteUnsupportedCss('filter: blur() is not supported on non-SVG DOM elements.');
+    }
+  };
+
+  const getUntransformedBox = (
+    el: Element,
+    rect: DOMRect,
+    rawMatrix: [number, number, number, number, number, number] | null,
+  ): { x: number; y: number; w: number; h: number } => {
+    if (!rawMatrix) return { x: rect.left, y: rect.top, w: rect.width, h: rect.height };
+    const htmlEl = el as HTMLElement;
+    const lw = htmlEl.offsetWidth || rect.width;
+    const lh = htmlEl.offsetHeight || rect.height;
+    const cx = rect.left + rect.width / 2;
+    const cy = rect.top + rect.height / 2;
+    return { x: cx - lw / 2, y: cy - lh / 2, w: lw, h: lh };
+  };
+
+  const walkElement = async (
+    el: Element,
+    effectiveBg: RgbColor,
+    accumulatedOpacity: number,
+    depth: number,
+    isFixedContext: boolean,
+    activeClip: ClipRectPx | undefined,
+    activeTransform: InheritedTransform | undefined,
+    containerLeftPx: number,
+    containerRightPx: number,
+  ) => {
     const tag = el.tagName.toLowerCase();
-    if (tag === 'script' || tag === 'style' || tag === 'meta' || tag === 'link' || tag === 'title' || tag === 'head') {
+    if (
+      tag === 'script' ||
+      tag === 'style' ||
+      tag === 'meta' ||
+      tag === 'link' ||
+      tag === 'title' ||
+      tag === 'head'
+    ) {
       return;
     }
 
     const cs = win.getComputedStyle(el);
     if (cs.display === 'none' || cs.visibility === 'hidden') return;
 
-    const localOpacity = Math.min(1, Math.max(0, parseFloat(cs.opacity) || 0));
-    const totalOpacity = accumulatedOpacity * (Number.isNaN(parseFloat(cs.opacity)) ? 1 : localOpacity);
-    if (totalOpacity <= 0.01) return;
+    collectCssWarnings(cs);
 
-    // Inline <svg> logo / icon -> native pure vector PDF paths (or 3x fallback if gradients/filters)
-    if (tag === 'svg') {
-      const svgOps = await extractSvgOps(el as SVGSVGElement, win, effectiveBg, totalOpacity, () => zCursor++);
-      for (const sOp of svgOps) recordOp(sOp);
-      return;
-    }
+    const parsedOpacity = parseFloat(cs.opacity);
+    const localOpacity = Number.isNaN(parsedOpacity) ? 1 : Math.min(1, Math.max(0, parsedOpacity));
+    const totalOpacity = accumulatedOpacity * localOpacity;
+    if (totalOpacity <= 0.008) return;
 
-    // <img> logo / photo -> crisp 3x JPEG XObject composited over effectiveBg with rounded clipping
-    if (tag === 'img') {
-      const radii = parseRadii(cs);
-      const imgOp = await extractImgOp(el as HTMLImageElement, cs, effectiveBg, zCursor++ + 40, radii);
-      if (imgOp) recordOp(imgOp);
-      return;
-    }
+    const isFixedSelf = !isFixedContext && cs.position === 'fixed';
+    const nextIsFixed = isFixedContext || isFixedSelf;
 
-    const htmlEl = el as HTMLElement;
-    const isTable = tag === 'table';
-    const isThead = tag === 'thead';
-    const isTr = tag === 'tr';
-
-    // Track atomic elements that must not be sliced across page breaks
-    if (
-      isTr ||
-      el.classList.contains('pagelock-avoid-break') ||
-      cs.breakInside === 'avoid' ||
-      cs.pageBreakInside === 'avoid'
-    ) {
-      const box = el.getBoundingClientRect();
-      if (box.height > 4 && box.height < pageHeightPx * 0.92) {
-        avoidBoxes.push({ top: box.top, bottom: box.bottom });
-      }
-    }
-
-    // Track repeating <thead> vector group for multi-page tables
-    let pushedThead = false;
-    if (isThead && el.parentElement && el.parentElement.tagName.toLowerCase() === 'table') {
-      const tableEl = el.parentElement as HTMLElement;
-      const tBox = tableEl.getBoundingClientRect();
-      const hBox = el.getBoundingClientRect();
-      if (hBox.height > 4 && tBox.height > hBox.height * 2) {
-        const bucket: VectorOp[] = [];
-        activeTheadStack.push(bucket);
-        theadGroupMap.set(tableEl, {
-          top: tBox.top,
-          bottom: tBox.bottom,
-          headerTop: hBox.top,
-          headerHeight: hBox.height,
-          ops: bucket,
-        });
-        pushedThead = true;
-      }
-    }
-
-    const rect = getEffectiveOffsetBox(el);
-    const hasSize = rect.w > 0.25 && rect.h > 0.25;
+    // Detect explicit CSS transform on this element (e.g. rotated watermark, skewX banner)
     const rawMatrix = parseCssMatrix2d(cs.transform);
+    const rect = el.getBoundingClientRect();
 
-    // Paint background color
-    let nextBg = effectiveBg;
-    const bgParsed = parseCssColor(cs.backgroundColor);
-    if (bgParsed && hasSize) {
-      const paintedBg = compositeColor(bgParsed, effectiveBg, totalOpacity);
-      nextBg = paintedBg;
+    // If this element starts a position: fixed overlay (e.g., watermark), measure inside pageHeightPx viewport!
+    let fixedRestoreStyle: string | null = null;
+    if (isFixedSelf && el.parentElement === doc.body) {
+      // Nothing to mutate if iframe already laid out; normalize top relative to single pageHeightPx if stretched
+      fixedRestoreStyle = null;
+    }
+    void fixedRestoreStyle;
 
-      if (rawMatrix) {
-        // Compute untransformed local width/height using offsetWidth/offsetHeight so skewX/rotate stay razor sharp
-        const lw = htmlEl.offsetWidth || rect.w;
-        const lh = htmlEl.offsetHeight || rect.h;
-        const cx = rect.x + rect.w / 2;
-        const cy = rect.y + rect.h / 2;
-        const localLeft = cx - lw / 2;
-        const localTop = cy - lh / 2;
-        const { ox, oy } = parseTransformOriginPx(cs, lw, lh);
-        const quad = computeTransformedQuad(localLeft, localTop, lw, lh, ox, oy, rawMatrix);
-        recordOp({
-          kind: 'quad',
-          z: zCursor++ + depth * 0.001,
-          points: quad,
-          fill: paintedBg,
-        });
-      } else {
-        let radii = parseRadii(cs);
-        // Propagate outer left/right corner radii from first/last <th>/<td> onto <tr> background fill
-        if (isTr && el.children.length > 0) {
-          const firstCellCs = win.getComputedStyle(el.children[0]);
-          const lastCellCs = win.getComputedStyle(el.children[el.children.length - 1]);
-          radii = {
-            tl: Math.max(radii.tl, parseFloat(firstCellCs.borderTopLeftRadius) || 0),
-            bl: Math.max(radii.bl, parseFloat(firstCellCs.borderBottomLeftRadius) || 0),
-            tr: Math.max(radii.tr, parseFloat(lastCellCs.borderTopRightRadius) || 0),
-            br: Math.max(radii.br, parseFloat(lastCellCs.borderBottomRightRadius) || 0),
-          };
+    // Track explicit page breaks (modern break-* and legacy page-break-*)
+    if (!nextIsFixed && el !== doc.body) {
+      const breakBeforeVal = cs.breakBefore || (cs as CSSStyleDeclaration & { pageBreakBefore?: string }).pageBreakBefore;
+      const breakAfterVal = cs.breakAfter || (cs as CSSStyleDeclaration & { pageBreakAfter?: string }).pageBreakAfter;
+      if (isForcedBreakValue(breakBeforeVal)) {
+        explicitBreaks.push(Math.round(rect.top));
+      }
+      if (isForcedBreakValue(breakAfterVal)) {
+        explicitBreaks.push(Math.round(rect.bottom));
+      }
+    }
+
+    // Track heading boxes for orphan protection (h1..h6 or break-after: avoid)
+    const isHeading = /^h[1-6]$/.test(tag);
+    if (!nextIsFixed && (isHeading || isAvoidBreakValue(cs.breakAfter))) {
+      const nextEl = el.nextElementSibling;
+      const nextTop = nextEl ? nextEl.getBoundingClientRect().top : undefined;
+      if (rect.height > 4 && rect.height < pageHeightPx * 0.4) {
+        headingBoxes.push({ top: rect.top, bottom: rect.bottom, nextTop });
+      }
+    }
+
+    // Handle rotated/transformed element: temporarily remove inline transform ONLY for exact DOM
+    // layout measurement of child text/SVG/borders, then restore immediately in finally!
+    let ownTransform: InheritedTransform | undefined = activeTransform;
+    let savedInlineTransform: string | null = null;
+    let localBox = getUntransformedBox(el, rect, rawMatrix);
+    if (rawMatrix) {
+      const htmlEl = el as HTMLElement;
+      const inlinePrev = htmlEl.style.transform;
+      const isDirectInline = Boolean(inlinePrev && inlinePrev !== 'none');
+      // Capture untransformed origin box from current center + offsetWidth/offsetHeight
+      const { ox, oy } = parseTransformOriginPx(cs, localBox.w, localBox.h);
+      ownTransform = {
+        matrix: rawMatrix,
+        originX: localBox.x + ox,
+        originY: localBox.y + oy,
+      };
+      // Temporarily suspend transform to extract crisp untransformed child Range rects & SVG geometry
+      savedInlineTransform = isDirectInline ? inlinePrev : '';
+      htmlEl.style.setProperty('transform', 'none', 'important');
+      const unRect = el.getBoundingClientRect();
+      if (unRect.width > 0.25 && unRect.height > 0.25) {
+        localBox = { x: unRect.left, y: unRect.top, w: unRect.width, h: unRect.height };
+        const origin2 = parseTransformOriginPx(cs, localBox.w, localBox.h);
+        ownTransform = {
+          matrix: rawMatrix,
+          originX: localBox.x + origin2.ox,
+          originY: localBox.y + origin2.oy,
+        };
+      }
+    }
+
+    try {
+      // Check horizontal overflow / clipping against page boundaries (non-rotated flow elements)
+      if (!nextIsFixed && !ownTransform && el !== doc.body && rect.width > 1 && reportedOverflowEls < 25) {
+        const textSample = (el.textContent || '').trim().slice(0, 36);
+        const overflowsPageEdge = rect.right > pageWidthPx + 1.5;
+        const overflowsPrintable = !overflowsPageEdge && rect.right > printableRightPx + 2.5 && tag !== 'div';
+        if (overflowsPageEdge) {
+          // Only report leaf-most offenders (don't flood with every ancestor)
+          const hasWiderChild = Array.from(el.children).some((c) => c.getBoundingClientRect().right > pageWidthPx + 1.5);
+          if (!hasWiderChild) {
+            horizontalOverflowCount += 1;
+            reportedOverflowEls += 1;
+            const pageNum = Math.max(1, Math.floor(rect.top / pageHeightPx) + 1);
+            issues.push({
+              severity: 'error',
+              category: 'clipping',
+              pageNumber: pageNum,
+              message: `<${tag}> extends ${(rect.right - pageWidthPx).toFixed(1)}px past right page edge${textSample ? `: "${textSample}"` : ''}`,
+              details: `right=${rect.right.toFixed(1)}px vs pageWidth=${pageWidthPx}px`,
+            });
+          }
+        } else if (overflowsPrintable && el.children.length === 0 && textSample) {
+          horizontalOverflowCount += 1;
+          reportedOverflowEls += 1;
+          const pageNum = Math.max(1, Math.floor(rect.top / pageHeightPx) + 1);
+          issues.push({
+            severity: 'warning',
+            category: 'overflow',
+            pageNumber: pageNum,
+            message: `<${tag}> extends ${(rect.right - printableRightPx).toFixed(1)}px into page margin: "${textSample}"`,
+          });
         }
+      }
 
-        // Propagate rounded corners for <table> when single-row teal banner has border-radius
-        if (isTable && el.querySelectorAll('tr').length === 1) {
-          const row = el.querySelector('tr');
-          if (row && row.children.length > 0) {
-            const firstCs = win.getComputedStyle(row.children[0]);
-            const lastCs = win.getComputedStyle(row.children[row.children.length - 1]);
+      // Compute container clipping rect if overflow: hidden / clip
+      const hasOverflowClip =
+        !ownTransform &&
+        (cs.overflowX === 'hidden' ||
+          cs.overflowX === 'clip' ||
+          cs.overflowY === 'hidden' ||
+          cs.overflowY === 'clip');
+      const nextClip = hasOverflowClip
+        ? intersectClipRects(activeClip, { x: localBox.x, y: localBox.y, w: localBox.w, h: localBox.h })
+        : activeClip;
+
+      // Detect vertical clipping where scrollHeight significantly exceeds clipped clientHeight
+      if (hasOverflowClip && !nextIsFixed && el !== doc.body) {
+        const htmlEl = el as HTMLElement;
+        if (htmlEl.scrollHeight > htmlEl.clientHeight + 8 && htmlEl.clientHeight > 4) {
+          verticalClippingCount += 1;
+          const pageNum = Math.max(1, Math.floor(rect.top / pageHeightPx) + 1);
+          issues.push({
+            severity: 'error',
+            category: 'clipping',
+            pageNumber: pageNum,
+            message: `<${tag}> clips ${Math.round(htmlEl.scrollHeight - htmlEl.clientHeight)}px of vertical overflow (overflow: hidden).`,
+          });
+        }
+      }
+
+      // Inline <svg> -> native pure vector PDF paths (with clipRect + group opacity + dasharray)
+      // or 3x transparent alpha FlateDecode/SMask fallback for <text>/gradients/filters/transforms.
+      if (tag === 'svg') {
+        const svgOps = await extractSvgOps(el as SVGSVGElement, win, effectiveBg, totalOpacity, () => zCursor++, {
+          clipRect: nextClip,
+          onWarning: (msg) => recordMediaWarning(msg, 'svg'),
+          transform: ownTransform,
+          localBox,
+        });
+        for (const sOp of svgOps) {
+          if (nextIsFixed) sOp.z += 5500;
+          recordOp(sOp, nextIsFixed);
+        }
+        return;
+      }
+
+      // <img> -> crisp 3x JPEG XObject composited over effectiveBg with rounded clip & transform
+      if (tag === 'img') {
+        const radii = parseRadii(cs);
+        const imgOp = await extractImgOp(el as HTMLImageElement, cs, effectiveBg, zCursor++ + 40, radii, {
+          opacity: totalOpacity,
+          clipRect: nextClip,
+          onWarning: (msg) => recordMediaWarning(msg, 'image'),
+          transform: ownTransform,
+        });
+        if (imgOp) {
+          if (nextIsFixed) imgOp.z += 5500;
+          recordOp(imgOp, nextIsFixed);
+        }
+        return;
+      }
+
+      const isTable = tag === 'table';
+      const isThead = tag === 'thead';
+      const isTr = tag === 'tr';
+
+      // Track atomic elements that must not be sliced across page breaks (cards, rows, signatures, summary blocks)
+      const breakInsideVal =
+        cs.breakInside || (cs as CSSStyleDeclaration & { pageBreakInside?: string }).pageBreakInside;
+      if (
+        !nextIsFixed &&
+        (isTr ||
+          el.classList.contains('pagelock-avoid-break') ||
+          isAvoidBreakValue(breakInsideVal))
+      ) {
+        const box = el.getBoundingClientRect();
+        if (box.height > 4) {
+          avoidBoxes.push({ top: box.top, bottom: box.bottom });
+        }
+      }
+
+      // Track repeating <thead> vector group for multi-page tables
+      let pushedThead = false;
+      if (!nextIsFixed && isThead && el.parentElement && el.parentElement.tagName.toLowerCase() === 'table') {
+        const tableEl = el.parentElement as HTMLElement;
+        const tBox = tableEl.getBoundingClientRect();
+        const hBox = el.getBoundingClientRect();
+        if (hBox.height > 4 && tBox.height > hBox.height * 1.8) {
+          const bucket: VectorOp[] = [];
+          activeTheadStack.push(bucket);
+          theadGroupMap.set(tableEl, {
+            top: tBox.top,
+            bottom: tBox.bottom,
+            headerTop: hBox.top,
+            headerHeight: hBox.height,
+            ops: bucket,
+          });
+          pushedThead = true;
+        }
+      }
+
+      const hasSize = localBox.w > 0.25 && localBox.h > 0.25;
+      const parsedZ = parseInt(cs.zIndex, 10);
+      const baseZOffset = nextIsFixed ? (!Number.isNaN(parsedZ) && parsedZ < 0 ? -500 : 6000) : 0;
+
+      // Paint background color (skip redundant pure-white doc.body rect so z-index: -1 watermarks remain visible!)
+      let nextBg = effectiveBg;
+      const bgParsed = parseCssColor(cs.backgroundColor);
+      const isWhiteBodyBg =
+        el === doc.body && bgParsed && bgParsed.r > 0.99 && bgParsed.g > 0.99 && bgParsed.b > 0.99;
+      if (bgParsed && hasSize && !isWhiteBodyBg) {
+        const useExtOpacity = totalOpacity < 0.995 && ownTransform;
+        const paintedBg = useExtOpacity ? bgParsed : compositeColor(bgParsed, effectiveBg, totalOpacity);
+        if (!useExtOpacity) nextBg = paintedBg;
+
+        if (ownTransform) {
+          const quad = computeTransformedQuad(
+            localBox.x,
+            localBox.y,
+            localBox.w,
+            localBox.h,
+            ownTransform.originX - localBox.x,
+            ownTransform.originY - localBox.y,
+            ownTransform.matrix,
+          );
+          recordOp(
+            {
+              kind: 'quad',
+              z: zCursor++ + baseZOffset + depth * 0.001,
+              points: quad,
+              fill: paintedBg,
+              opacity: useExtOpacity ? totalOpacity * bgParsed.a : undefined,
+              clipRect: activeClip,
+            },
+            nextIsFixed,
+          );
+        } else {
+          let radii = parseRadii(cs);
+          if (isTr && el.children.length > 0) {
+            const firstCellCs = win.getComputedStyle(el.children[0]);
+            const lastCellCs = win.getComputedStyle(el.children[el.children.length - 1]);
             radii = {
-              tl: Math.max(radii.tl, parseFloat(firstCs.borderTopLeftRadius) || 0),
-              bl: Math.max(radii.bl, parseFloat(firstCs.borderBottomLeftRadius) || 0),
-              tr: Math.max(radii.tr, parseFloat(lastCs.borderTopRightRadius) || 0),
-              br: Math.max(radii.br, parseFloat(lastCs.borderBottomRightRadius) || 0),
+              tl: Math.max(radii.tl, parseFloat(firstCellCs.borderTopLeftRadius) || 0),
+              bl: Math.max(radii.bl, parseFloat(firstCellCs.borderBottomLeftRadius) || 0),
+              tr: Math.max(radii.tr, parseFloat(lastCellCs.borderTopRightRadius) || 0),
+              br: Math.max(radii.br, parseFloat(lastCellCs.borderBottomRightRadius) || 0),
             };
           }
+          if (isTable && el.querySelectorAll('tr').length === 1) {
+            const row = el.querySelector('tr');
+            if (row && row.children.length > 0) {
+              const firstCs = win.getComputedStyle(row.children[0]);
+              const lastCs = win.getComputedStyle(row.children[row.children.length - 1]);
+              radii = {
+                tl: Math.max(radii.tl, parseFloat(firstCs.borderTopLeftRadius) || 0),
+                bl: Math.max(radii.bl, parseFloat(firstCs.borderBottomLeftRadius) || 0),
+                tr: Math.max(radii.tr, parseFloat(lastCs.borderTopRightRadius) || 0),
+                br: Math.max(radii.br, parseFloat(lastCs.borderBottomRightRadius) || 0),
+              };
+            }
+          }
+
+          recordOp(
+            {
+              kind: 'rect',
+              z: zCursor++ + baseZOffset + depth * 0.001,
+              x: localBox.x,
+              y: localBox.y,
+              w: localBox.w,
+              h: localBox.h,
+              fill: paintedBg,
+              radii,
+              clipRect: activeClip,
+            },
+            nextIsFixed,
+          );
         }
-
-        recordOp({
-          kind: 'rect',
-          z: zCursor++ + depth * 0.001,
-          x: rect.x,
-          y: rect.y,
-          w: rect.w,
-          h: rect.h,
-          fill: paintedBg,
-          radii,
-        });
       }
-    }
 
-    // Paint crisp solid borders (deduped later so collapsed table borders never double up)
-    if (hasSize && !rawMatrix) {
-      const bt = parseFloat(cs.borderTopWidth) || 0;
-      const br = parseFloat(cs.borderRightWidth) || 0;
-      const bb = parseFloat(cs.borderBottomWidth) || 0;
-      const bl = parseFloat(cs.borderLeftWidth) || 0;
+      // Paint crisp solid/dashed/dotted borders (deduped later)
+      if (hasSize && !ownTransform) {
+        const bt = parseFloat(cs.borderTopWidth) || 0;
+        const br = parseFloat(cs.borderRightWidth) || 0;
+        const bb = parseFloat(cs.borderBottomWidth) || 0;
+        const bl = parseFloat(cs.borderLeftWidth) || 0;
 
-      const emitEdge = (
-        width: number,
-        style: string,
-        colorRaw: string,
-        x: number,
-        y: number,
-        w: number,
-        h: number,
-      ) => {
-        if (width < 0.2 || style === 'none' || style === 'hidden') return;
-        const c = parseCssColor(colorRaw);
-        if (!c) return;
-        const lineOp: VectorBorderLineOp = {
-          kind: 'line',
-          z: zCursor++ + 0.005,
-          x,
-          y,
-          w,
-          h,
-          color: compositeColor(c, effectiveBg, totalOpacity),
+        const emitEdge = (
+          width: number,
+          style: string,
+          colorRaw: string,
+          x: number,
+          y: number,
+          w: number,
+          h: number,
+        ) => {
+          if (width < 0.2 || style === 'none' || style === 'hidden') return;
+          const c = parseCssColor(colorRaw);
+          if (!c) return;
+          const lineOp: VectorBorderLineOp = {
+            kind: 'line',
+            z: zCursor++ + baseZOffset + 0.005,
+            x,
+            y,
+            w,
+            h,
+            color: compositeColor(c, effectiveBg, totalOpacity),
+            dashed: style === 'dashed',
+            dotted: style === 'dotted',
+            clipRect: activeClip,
+          };
+          if (nextIsFixed) {
+            fixedRawBorderLines.push(lineOp);
+          } else {
+            rawBorderLines.push(lineOp);
+            if (activeTheadStack.length > 0) {
+              activeTheadStack[activeTheadStack.length - 1].push(lineOp);
+            }
+          }
         };
-        rawBorderLines.push(lineOp);
-        if (activeTheadStack.length > 0) {
-          activeTheadStack[activeTheadStack.length - 1].push(lineOp);
-        }
-      };
 
-      emitEdge(bt, cs.borderTopStyle, cs.borderTopColor, rect.x, rect.y, rect.w, bt);
-      emitEdge(bb, cs.borderBottomStyle, cs.borderBottomColor, rect.x, rect.y + rect.h - bb, rect.w, bb);
-      emitEdge(bl, cs.borderLeftStyle, cs.borderLeftColor, rect.x, rect.y, bl, rect.h);
-      emitEdge(br, cs.borderRightStyle, cs.borderRightColor, rect.x + rect.w - br, rect.y, br, rect.h);
-    }
-
-    // Paint CSS background-image: url(...) logos if present
-    if (hasSize && cs.backgroundImage && cs.backgroundImage.includes('url(')) {
-      const bgImgOp = await extractCssBgImageOp(
-        cs.backgroundImage,
-        el.getBoundingClientRect(),
-        cs,
-        nextBg,
-        zCursor++ + 20,
-        parseRadii(cs),
-      );
-      if (bgImgOp) recordOp(bgImgOp);
-    }
-
-    // Walk children (elements & direct text nodes) in exact DOM paint order
-    const childNodes = Array.from(el.childNodes);
-    for (const node of childNodes) {
-      if (node.nodeType === 1) {
-        await walkElement(node as Element, nextBg, totalOpacity, depth + 1);
-      } else if (node.nodeType === 3) {
-        const rawText = node.textContent ?? '';
-        if (!rawText.trim()) continue;
-        extractTextNodeLines(node as Text, cs, nextBg, totalOpacity, doc, (op) => recordOp(op), () => zCursor++);
+        emitEdge(bt, cs.borderTopStyle, cs.borderTopColor, localBox.x, localBox.y, localBox.w, bt);
+        emitEdge(bb, cs.borderBottomStyle, cs.borderBottomColor, localBox.x, localBox.y + localBox.h - bb, localBox.w, bb);
+        emitEdge(bl, cs.borderLeftStyle, cs.borderLeftColor, localBox.x, localBox.y, bl, localBox.h);
+        emitEdge(br, cs.borderRightStyle, cs.borderRightColor, localBox.x + localBox.w - br, localBox.y, br, localBox.h);
       }
-    }
 
-    if (pushedThead) {
-      activeTheadStack.pop();
+      // Paint CSS background-image: url(...) if present
+      if (hasSize && cs.backgroundImage && cs.backgroundImage.includes('url(')) {
+        const bgImgOp = await extractCssBgImageOp(
+          cs.backgroundImage,
+          el.getBoundingClientRect(),
+          cs,
+          nextBg,
+          zCursor++ + baseZOffset + 20,
+          parseRadii(cs),
+          {
+            opacity: totalOpacity,
+            clipRect: nextClip,
+            onWarning: (msg) => recordMediaWarning(msg, 'image'),
+          },
+        );
+        if (bgImgOp) recordOp(bgImgOp, nextIsFixed);
+      }
+
+      // Determine child container horizontal bounds for tighter right-aligned text clamping & overflow checks
+      const nextContainerLeft =
+        tag === 'td' || tag === 'th' || cs.display === 'block' || cs.display === 'flex' || cs.display === 'grid'
+          ? Math.max(printableLeftPx, localBox.x)
+          : containerLeftPx;
+      const nextContainerRight =
+        tag === 'td' || tag === 'th' || cs.display === 'block' || cs.display === 'flex' || cs.display === 'grid'
+          ? Math.min(pageWidthPx, localBox.x + localBox.w)
+          : containerRightPx;
+
+      // Walk children in exact DOM paint order
+      const childNodes = Array.from(el.childNodes);
+      for (const node of childNodes) {
+        if (node.nodeType === 1) {
+          await walkElement(
+            node as Element,
+            nextBg,
+            totalOpacity,
+            depth + 1,
+            nextIsFixed,
+            nextClip,
+            ownTransform,
+            nextContainerLeft,
+            nextContainerRight,
+          );
+        } else if (node.nodeType === 3) {
+          const rawText = node.textContent ?? '';
+          if (!rawText.trim()) continue;
+          const fallbackRunsAdded = await extractTextNodeLines(
+            node as Text,
+            cs,
+            nextBg,
+            totalOpacity,
+            doc,
+            (op) => recordOp(op, nextIsFixed),
+            () => zCursor++ + baseZOffset,
+            {
+              clipRect: nextClip,
+              transform: ownTransform,
+              containerLeftPx: nextContainerLeft,
+              containerRightPx: nextContainerRight,
+              isFixed: nextIsFixed,
+              missingGlyphMap,
+              probeCanvas,
+            },
+          );
+          fallbackRasterizedRuns += fallbackRunsAdded;
+        }
+      }
+
+      if (pushedThead) {
+        activeTheadStack.pop();
+      }
+    } finally {
+      if (savedInlineTransform !== null) {
+        const htmlEl = el as HTMLElement;
+        if (savedInlineTransform) {
+          htmlEl.style.transform = savedInlineTransform;
+        } else {
+          htmlEl.style.removeProperty('transform');
+        }
+      }
     }
   };
 
-  await walkElement(doc.body, WHITE, 1, 0);
+  await walkElement(doc.body, WHITE, 1, 0, false, undefined, undefined, printableLeftPx, printableRightPx);
 
-  // Add deduplicated border lines cleanly above backgrounds and below/inline with text
-  const cleanBorders = dedupeBorderLines(rawBorderLines);
-  ops.push(...cleanBorders);
+  ops.push(...dedupeBorderLines(rawBorderLines));
+  fixedOps.push(...dedupeBorderLines(fixedRawBorderLines));
 
   for (const [, info] of theadGroupMap.entries()) {
     repeatingHeaders.push({
@@ -311,20 +669,114 @@ async function extractVectorScene(doc: Document, pageWidthPx: number, pageHeight
     pageHeightPx,
   );
 
+  // Check root horizontal scroll overflow (e.g. wide unbreakable URL or table exceeding page width)
+  const docScrollWidth = Math.max(doc.documentElement.scrollWidth || 0, doc.body.scrollWidth || 0);
+  if (docScrollWidth > pageWidthPx + 2) {
+    horizontalOverflowCount += 1;
+    issues.push({
+      severity: 'error',
+      category: 'overflow',
+      message: `Document content width (${Math.ceil(docScrollWidth)}px) exceeds configured page width (${pageWidthPx}px).`,
+    });
+  }
+
+  // Record missing-glyph & fallback diagnostics cleanly
+  const missingGlyphs = Array.from(missingGlyphMap.values());
+  const unavailableGlyphs = missingGlyphs.filter((g) => !g.renderedViaFallback);
+  const fallbackOnlyGlyphs = missingGlyphs.filter((g) => g.renderedViaFallback);
+  const emojiGlyphs = missingGlyphs.filter((g) => g.isEmoji);
+
+  if (unavailableGlyphs.length > 0) {
+    issues.push({
+      severity: 'error',
+      category: 'glyph',
+      message: `${unavailableGlyphs.length} unique glyph(s) could not be rendered by installed fonts: ${unavailableGlyphs
+        .slice(0, 12)
+        .map((g) => `${g.char} (${g.codePoint})`)
+        .join(', ')}`,
+    });
+  }
+  if (fallbackOnlyGlyphs.length > 0) {
+    const scripts = Array.from(new Set(fallbackOnlyGlyphs.map((g) => g.script))).join(', ');
+    issues.push({
+      severity: 'warning',
+      category: 'font',
+      message: `${fallbackRasterizedRuns} multilingual/symbol text run(s) (${scripts}) were rasterized with alpha transparency using browser Unicode shaping fallback so glyphs render accurately without blank spaces.`,
+      details:
+        'Zero-dependency PDF 1.4 Type1 backend embeds WinAnsi fonts only; complex Indic scripts, math, arrows, ₹, and color emoji are preserved visually as lossless 3.5x FlateDecode+/SMask graphics.',
+    });
+  }
+  if (emojiGlyphs.length > 0) {
+    issues.push({
+      severity: 'warning',
+      category: 'glyph',
+      message: `Color emoji (${emojiGlyphs.length} unique) are rendered via high-DPI raster fallback because PDF Type1 fonts cannot embed COLR/CBDT color emoji glyphs.`,
+    });
+  }
+  if (failedWebFonts.length > 0) {
+    issues.push({
+      severity: 'error',
+      category: 'font',
+      message: `Failed to load web font(s): ${failedWebFonts.join(', ')}.`,
+    });
+  }
+
+  // Explicitly document limitations that cannot be verified automatically in zero-dep mode
+  issues.push({
+    severity: 'undetectable',
+    category: 'css',
+    message:
+      'Visual print-driver differences (external PDF viewer kerning, hardware color profile, and screen-reader tagging) cannot be verified solely inside the PDF binary generator.',
+  });
+
+  const bodyPadT = parseFloat(bodyCs.paddingTop) || 0;
+  const bodyPadB = parseFloat(bodyCs.paddingBottom) || 0;
+  const printableWidthMm = Number(((pageWidthPx - bodyPadL - bodyPadR) / PX_PER_MM).toFixed(1));
+  const effectiveMarginsMm = {
+    top: Number((bodyPadT / PX_PER_MM).toFixed(1)),
+    right: Number((bodyPadR / PX_PER_MM).toFixed(1)),
+    bottom: Number((bodyPadB / PX_PER_MM).toFixed(1)),
+    left: Number((bodyPadL / PX_PER_MM).toFixed(1)),
+  };
+
   return {
     widthPx: pageWidthPx,
     heightPx: Math.ceil(totalHeight),
     ops,
+    fixedOps,
     avoidBoxes,
+    explicitBreaks,
+    headingBoxes,
     repeatingHeaders,
+    diagnostics: {
+      issues,
+      missingGlyphs,
+      fontStatus: {
+        embeddedBaseFonts: [],
+        fallbackRasterizedRuns,
+        webFontsLoaded,
+        failedWebFonts,
+        backendNote:
+          fallbackRasterizedRuns > 0
+            ? 'Hybrid output: WinAnsi text is selectable Type1 vector; non-WinAnsi scripts/symbols/emoji use lossless 3.5x alpha-masked canvas fallback.'
+            : 'Pure Type1 WinAnsi vector fonts embedded; zero fallback rasterization required.',
+      },
+      unsupportedCss: Array.from(unsupportedCssSet),
+      mediaWarnings,
+      horizontalOverflowCount,
+      verticalClippingCount,
+      printableWidthMm: Number.isFinite(printableWidthMm) ? printableWidthMm : geometry.contentWidthMm,
+      marginsMm: effectiveMarginsMm,
+    },
   };
 }
 
 /**
- * Splits a text node into exact rendered visual lines using DOM Range.getClientRects(),
- * preserving inline wrapping, text-transform, letter-spacing, font weight, and alignment.
+ * Splits a text node into exact rendered visual lines using full Unicode code-point iteration
+ * (safe for emoji surrogate pairs, Tamil & Hindi vowel clusters). WinAnsi lines emit selectable
+ * vector BT ... Tj ET ops; non-WinAnsi lines route through alpha-masked high-DPI canvas fallback.
  */
-function extractTextNodeLines(
+async function extractTextNodeLines(
   textNode: Text,
   cs: CSSStyleDeclaration,
   bgColor: RgbColor,
@@ -332,13 +784,28 @@ function extractTextNodeLines(
   doc: Document,
   emit: (op: VectorOp) => void,
   nextZ: () => number,
-) {
+  ctx: {
+    clipRect?: ClipRectPx;
+    transform?: InheritedTransform;
+    containerLeftPx: number;
+    containerRightPx: number;
+    isFixed: boolean;
+    missingGlyphMap: Map<string, MissingGlyphEntry>;
+    probeCanvas: HTMLCanvasElement;
+  },
+): Promise<number> {
   const full = textNode.textContent ?? '';
   const colorRaw = parseCssColor(cs.color) ?? { r: 0.1, g: 0.1, b: 0.15, a: 1 };
-  const color = compositeColor(colorRaw, bgColor, opacity);
+  // For rotated/translucent watermarks, use true PDF ExtGState opacity instead of pre-baking against bg
+  const useExtOpacity = opacity < 0.995 && Boolean(ctx.transform || ctx.isFixed);
+  const effectiveColor = useExtOpacity ? colorRaw : compositeColor(colorRaw, bgColor, opacity);
+  const opAlpha = useExtOpacity ? opacity * colorRaw.a : undefined;
+
   const fontSizePx = parseFloat(cs.fontSize) || 12;
   const fontWeight = parseInt(cs.fontWeight, 10) || (cs.fontWeight === 'bold' ? 700 : 400);
-  const fontKey = resolvePdfFontKey(cs.fontFamily || 'sans-serif', fontWeight, cs.fontStyle || 'normal');
+  const fontStyle = cs.fontStyle || 'normal';
+  const fontFamily = cs.fontFamily || 'sans-serif';
+  const fontKey = resolvePdfFontKey(fontFamily, fontWeight, fontStyle);
   const rawLs = cs.letterSpacing === 'normal' ? 0 : parseFloat(cs.letterSpacing) || 0;
   const rawAlign = cs.textAlign || 'left';
   const textAlign: 'left' | 'center' | 'right' =
@@ -348,7 +815,6 @@ function extractTextNodeLines(
         ? 'center'
         : 'left';
 
-  // Build per-character bounding rects via a single reused Range to group into exact visual lines
   const range = doc.createRange();
   interface LineBucket {
     top: number;
@@ -359,28 +825,34 @@ function extractTextNodeLines(
   }
   const lines: LineBucket[] = [];
 
-  for (let i = 0; i < full.length; i++) {
-    const ch = full[i];
+  // Iterate by full Unicode code point so surrogate pairs (emoji) are NEVER split!
+  let utf16Offset = 0;
+  while (utf16Offset < full.length) {
+    const cp = full.codePointAt(utf16Offset)!;
+    const step = cp > 0xffff ? 2 : 1;
+    const ch = full.slice(utf16Offset, utf16Offset + step);
+
     if (ch === '\n' || ch === '\r' || ch === '\t') {
       if (lines.length > 0 && !lines[lines.length - 1].chars.endsWith(' ')) {
         lines[lines.length - 1].chars += ' ';
       }
+      utf16Offset += step;
       continue;
     }
 
-    range.setStart(textNode, i);
-    range.setEnd(textNode, i + 1);
+    range.setStart(textNode, utf16Offset);
+    range.setEnd(textNode, utf16Offset + step);
     const rects = range.getClientRects();
+    utf16Offset += step;
     if (!rects.length) continue;
 
     const r = rects[0];
     const isSpace = ch === ' ';
-    // Ignore collapsed whitespace rects at start/end of lines
     if (r.width <= 0.05 && isSpace) continue;
 
     const midY = (r.top + r.bottom) / 2;
     const prev = lines[lines.length - 1];
-    if (prev && Math.abs(midY - (prev.top + prev.bottom) / 2) < fontSizePx * 0.55) {
+    if (prev && Math.abs(midY - (prev.top + prev.bottom) / 2) < fontSizePx * 0.65) {
       prev.top = Math.min(prev.top, r.top);
       prev.bottom = Math.max(prev.bottom, r.bottom);
       if (!isSpace) {
@@ -399,33 +871,82 @@ function extractTextNodeLines(
     }
   }
 
+  let fallbackRuns = 0;
   for (const line of lines) {
     const normalized = line.chars.replace(/\s+/g, ' ').trim();
     if (!normalized) continue;
     const transformed = applyTextTransform(normalized, cs.textTransform || 'none');
     const lineCenterY = (line.top + line.bottom) / 2;
-    // Standard optical baseline offset for Type1 Helvetica/Times/Courier relative to CSS line box
     const baselineY = lineCenterY + fontSizePx * 0.34;
     const boxWidth = Math.max(1, line.right - line.left);
 
+    const unicodeInfo = analyzeTextUnicode(transformed);
+    if (unicodeInfo.requiresFallback) {
+      recordUnicodeDiagnostics(ctx.missingGlyphMap, unicodeInfo, fontFamily, ctx.probeCanvas);
+      const colorCss = `rgb(${Math.round(effectiveColor.r * 255)}, ${Math.round(effectiveColor.g * 255)}, ${Math.round(effectiveColor.b * 255)})`;
+      const raster = await rasterizeUnicodeTextLine({
+        text: transformed,
+        x: line.left,
+        rightX: line.right,
+        baselineY,
+        boxWidth,
+        textAlign,
+        fontSizePx,
+        fontWeight,
+        fontStyle,
+        fontFamily,
+        colorCss,
+        letterSpacingPx: rawLs,
+        hasEmoji: unicodeInfo.hasEmoji,
+      });
+
+      if (raster) {
+        fallbackRuns += 1;
+        emit({
+          kind: 'image',
+          z: nextZ() + 10000,
+          x: raster.drawX,
+          y: raster.drawY,
+          w: raster.drawW,
+          h: raster.drawH,
+          rgbFlateBytes: raster.image.rgbFlateBytes,
+          alphaFlateBytes: raster.image.alphaFlateBytes,
+          pixelWidth: raster.image.pixelWidth,
+          pixelHeight: raster.image.pixelHeight,
+          opacity: opAlpha,
+          clipRect: ctx.clipRect,
+          transform: ctx.transform,
+        });
+        continue;
+      }
+    }
+
+    // Pure WinAnsi selectable vector text operator
     emit({
       kind: 'text',
-      z: nextZ() + 10000, // Keep crisp text above all background fills & borders
+      z: nextZ() + 10000,
       text: transformed,
       x: line.left,
       y: baselineY,
       boxWidth,
       fontSizePx,
       fontKey,
-      color,
+      color: effectiveColor,
       letterSpacingPx: rawLs,
       textAlign,
+      opacity: opAlpha,
+      clipRect: ctx.clipRect,
+      transform: ctx.transform,
+      containerLeftPx: ctx.containerLeftPx,
+      containerRightPx: ctx.containerRightPx,
     });
   }
+
+  return fallbackRuns;
 }
 
 /**
- * Renders ANY custom HTML + CSS into a crisp, tiny, 100% selectable VECTOR PDF 1.4 binary
+ * Renders ANY custom HTML + CSS into a crisp, standards-compliant VECTOR PDF 1.4 binary
  * using zero external dependencies.
  */
 export async function renderHtmlToVectorPdf(
@@ -444,7 +965,7 @@ export async function renderHtmlToVectorPdf(
   const pageWidthPx = Math.round(geometry.widthMm * PX_PER_MM);
   const pageHeightPx = Math.round(geometry.heightMm * PX_PER_MM);
 
-  // Mount isolated hidden same-origin iframe so Tailwind / Dark Studio styles NEVER leak in
+  // Mount isolated hidden same-origin iframe so studio styles NEVER leak in
   const iframe = document.createElement('iframe');
   iframe.setAttribute('aria-hidden', 'true');
   iframe.setAttribute('sandbox', 'allow-same-origin');
@@ -466,14 +987,29 @@ export async function renderHtmlToVectorPdf(
     doc.write(htmlDoc);
     doc.close();
 
-    // Wait for fonts + <img> logos to finish loading inside the iframe
+    // Wait for fonts + collect loaded / failed web font status
+    const webFontsLoaded: string[] = [];
+    const failedWebFonts: string[] = [];
     await new Promise<void>((resolve) => {
       if ('fonts' in doc && doc.fonts?.ready) {
-        doc.fonts.ready.then(() => setTimeout(resolve, 60)).catch(() => setTimeout(resolve, 80));
+        doc.fonts.ready
+          .then(() => {
+            doc.fonts.forEach((f) => {
+              const name = f.family.replace(/['"]/g, '');
+              if (f.status === 'loaded' && !webFontsLoaded.includes(name)) {
+                webFontsLoaded.push(name);
+              } else if (f.status === 'error' && !failedWebFonts.includes(name)) {
+                failedWebFonts.push(name);
+              }
+            });
+            setTimeout(resolve, 60);
+          })
+          .catch(() => setTimeout(resolve, 80));
       } else {
         setTimeout(resolve, 80);
       }
     });
+
     const imgs = Array.from(doc.querySelectorAll('img'));
     await Promise.all(
       imgs.map((img) =>
@@ -487,11 +1023,50 @@ export async function renderHtmlToVectorPdf(
       ),
     );
 
+    // Lock position: fixed overlays/watermarks to their exact single-page viewport px coordinates
+    // BEFORE expanding the iframe to full document height (otherwise top: 50% shifts to multi-page middle!).
+    const fixedEls = Array.from(doc.querySelectorAll('*')).filter((el) => {
+      const s = doc.defaultView?.getComputedStyle(el);
+      return s && s.position === 'fixed';
+    });
+    for (const fEl of fixedEls) {
+      const htmlF = fEl as HTMLElement;
+      const fcs = doc.defaultView?.getComputedStyle(fEl);
+      if (!fcs) continue;
+      if (fcs.top && fcs.top !== 'auto') {
+        htmlF.style.setProperty('top', fcs.top, 'important');
+      }
+      if (fcs.left && fcs.left !== 'auto') {
+        htmlF.style.setProperty('left', fcs.left, 'important');
+      }
+      if (fcs.bottom && fcs.bottom !== 'auto') {
+        const computedH = parseFloat(fcs.height);
+        if (Number.isFinite(computedH) && computedH > 0) {
+          htmlF.style.setProperty('height', `${computedH}px`, 'important');
+        }
+        htmlF.style.setProperty('bottom', 'auto', 'important');
+      }
+      if (fcs.right && fcs.right !== 'auto') {
+        const computedW = parseFloat(fcs.width);
+        if (Number.isFinite(computedW) && computedW > 0) {
+          htmlF.style.setProperty('width', `${computedW}px`, 'important');
+        }
+        htmlF.style.setProperty('right', 'auto', 'important');
+      }
+    }
+
     // Resize iframe to exact document height so getBoundingClientRect reflects full layout
     const fullH = Math.max(doc.documentElement.scrollHeight || 0, doc.body.scrollHeight || 0, pageHeightPx);
     iframe.style.height = `${fullH}px`;
 
-    const scene = await extractVectorScene(doc, pageWidthPx, pageHeightPx);
+    const scene = await extractVectorScene(
+      doc,
+      pageWidthPx,
+      pageHeightPx,
+      geometry,
+      webFontsLoaded,
+      failedWebFonts,
+    );
     const durationMs = performance.now() - startedAt;
     return buildVectorPdfBinary(scene, geometry, config, durationMs);
   } catch (err) {

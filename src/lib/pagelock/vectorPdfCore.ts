@@ -2,15 +2,24 @@
  * luma-pdf — Zero-Dependency Pure-TypeScript Vector PDF 1.4 Core Engine
  *
  * Converts a normalized vector scene (rectangles with per-corner radii, transformed
- * polygons for skewX/rotate/scale, crisp deduplicated borders, and exact positioned
- * selectable text runs) into a tiny, standards-compliant PDF 1.4 binary.
+ * polygons for skewX/rotate/scale, crisp deduplicated borders, clipped SVG paths,
+ * ExtGState alpha opacity, fixed per-page overlays/watermarks, JPEG & FlateDecode
+ * RGBA/SMask XObjects, and selectable/rotated vector text runs) into a compact,
+ * standards-compliant PDF 1.4 binary with rich rendering diagnostics.
  *
  * Zero external dependencies. Works in Browser and Node.js.
  */
 
 import { PdfRenderError } from './errors';
-import { computeSmartPageSlices, type PageSlice } from './imagePdfWriter';
-import type { PdfConfig, PdfGenerationResult, ResolvedPageGeometry } from './types';
+import { computeEnhancedPageSlices, type PageSlice } from './imagePdfWriter';
+import type {
+  FontDiagnostics,
+  MissingGlyphEntry,
+  PdfConfig,
+  PdfDiagnosticItem,
+  PdfGenerationResult,
+  ResolvedPageGeometry,
+} from './types';
 
 export interface RgbColor {
   r: number; // 0..1
@@ -26,9 +35,21 @@ export interface CornerRadiiPx {
   bl: number;
 }
 
-export interface VectorRectOp {
-  kind: 'rect';
+export interface ClipRectPx {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+export interface VectorOpBase {
   z: number;
+  opacity?: number; // 0..1 PDF ExtGState alpha when < 0.995
+  clipRect?: ClipRectPx;
+}
+
+export interface VectorRectOp extends VectorOpBase {
+  kind: 'rect';
   x: number;
   y: number;
   w: number;
@@ -37,9 +58,8 @@ export interface VectorRectOp {
   radii: CornerRadiiPx;
 }
 
-export interface VectorQuadOp {
+export interface VectorQuadOp extends VectorOpBase {
   kind: 'quad';
-  z: number;
   points: [
     { x: number; y: number },
     { x: number; y: number },
@@ -49,31 +69,40 @@ export interface VectorQuadOp {
   fill: RgbColor;
 }
 
-export interface VectorBorderLineOp {
+export interface VectorBorderLineOp extends VectorOpBase {
   kind: 'line';
-  z: number;
   x: number;
   y: number;
   w: number;
   h: number;
   color: RgbColor;
   dashed?: boolean;
+  dotted?: boolean;
 }
 
 export type PdfBaseFontKey = 'F1' | 'F2' | 'F3' | 'F4' | 'F5' | 'F6' | 'F7' | 'F8';
 
-export interface VectorTextOp {
+export interface VectorTextOp extends VectorOpBase {
   kind: 'text';
-  z: number;
   text: string;
-  x: number; // px left edge of line box
-  y: number; // px baseline Y
+  x: number; // px left edge of line box (or untransformed anchor X if transformMatrix set)
+  y: number; // px baseline Y (or untransformed anchor Y if transformMatrix set)
   boxWidth: number; // px rendered line box width from DOM Range
   fontSizePx: number;
   fontKey: PdfBaseFontKey;
   color: RgbColor;
   letterSpacingPx: number;
   textAlign: 'left' | 'center' | 'right';
+  /** Optional 2D CSS matrix [a, b, c, d, e, f] rotating/scaling around (originX, originY) in page-px. */
+  transform?: {
+    matrix: [number, number, number, number, number, number];
+    originX: number;
+    originY: number;
+  };
+  /** Optional container right edge in px for tighter right-aligned / overflow checks. */
+  containerRightPx?: number;
+  /** Optional container left edge in px for clamping right-aligned runs. */
+  containerLeftPx?: number;
 }
 
 export type PdfPathCmd =
@@ -82,29 +111,38 @@ export type PdfPathCmd =
   | { cmd: 'c'; x1: number; y1: number; x2: number; y2: number; x: number; y: number }
   | { cmd: 'h' };
 
-export interface VectorSvgPathOp {
+export interface VectorSvgPathOp extends VectorOpBase {
   kind: 'svg-path';
-  z: number;
   commands: PdfPathCmd[];
   fill?: RgbColor;
   stroke?: RgbColor;
   strokeWidthPx?: number;
   strokeLinecap?: 'butt' | 'round' | 'square';
   strokeLinejoin?: 'miter' | 'round' | 'bevel';
+  strokeDashArrayPx?: number[];
   evenOdd?: boolean;
 }
 
-export interface VectorImageOp {
+export interface VectorImageOp extends VectorOpBase {
   kind: 'image';
-  z: number;
   x: number;
   y: number;
   w: number;
   h: number;
-  jpegBytes: Uint8Array;
+  /** Opaque DCTDecode JPEG bytes (used for photos/logos without alpha). */
+  jpegBytes?: Uint8Array;
+  /** Lossless FlateDecode DeviceRGB bytes + DeviceGray /SMask alpha channel (used for Unicode fallback text, emoji, transparent SVGs). */
+  rgbFlateBytes?: Uint8Array;
+  alphaFlateBytes?: Uint8Array;
   pixelWidth: number;
   pixelHeight: number;
   radii?: CornerRadiiPx;
+  /** Optional rotation/transform around (originX, originY) in page-px. */
+  transform?: {
+    matrix: [number, number, number, number, number, number];
+    originX: number;
+    originY: number;
+  };
 }
 
 export type VectorOp =
@@ -123,12 +161,29 @@ export interface RepeatingTableHeader {
   ops: VectorOp[];
 }
 
+export interface VectorSceneDiagnostics {
+  issues: PdfDiagnosticItem[];
+  missingGlyphs: MissingGlyphEntry[];
+  fontStatus: FontDiagnostics;
+  unsupportedCss: string[];
+  mediaWarnings: string[];
+  horizontalOverflowCount: number;
+  verticalClippingCount: number;
+  printableWidthMm?: number;
+  marginsMm?: { top: number; right: number; bottom: number; left: number };
+}
+
 export interface VectorScene {
   widthPx: number;
   heightPx: number;
   ops: VectorOp[];
+  /** Elements with position: fixed (watermarks, fixed headers/footers) stamped onto EVERY page. */
+  fixedOps?: VectorOp[];
   avoidBoxes: Array<{ top: number; bottom: number }>;
+  explicitBreaks?: number[];
+  headingBoxes?: Array<{ top: number; bottom: number; nextTop?: number }>;
   repeatingHeaders: RepeatingTableHeader[];
+  diagnostics?: VectorSceneDiagnostics;
 }
 
 // ---------------------------------------------------------------------------
@@ -192,8 +247,10 @@ export function measurePdfTextWidth(
   const table = isBold ? HELVETICA_BOLD_WIDTHS : HELVETICA_WIDTHS;
 
   let totalEm = 0;
-  for (let i = 0; i < text.length; i++) {
-    const code = text.charCodeAt(i);
+  let charCount = 0;
+  for (const ch of text) {
+    charCount += 1;
+    const code = ch.codePointAt(0) ?? 32;
     if (isMono) {
       totalEm += 600;
     } else if (code >= 32 && code <= 126) {
@@ -206,12 +263,16 @@ export function measurePdfTextWidth(
       totalEm += 350; // bullet •
     } else if (code === 0x2026) {
       totalEm += 1000; // ellipsis …
+    } else if (code === 0x20ac) {
+      totalEm += 556; // euro €
+    } else if (code === 0x00a3 || code === 0x00a5) {
+      totalEm += 556; // £ ¥
     } else {
       totalEm += 556;
     }
   }
 
-  const spacing = text.length > 1 ? letterSpacing * (text.length - 1) : 0;
+  const spacing = charCount > 1 ? letterSpacing * (charCount - 1) : 0;
   return (totalEm / 1000) * fontSize + spacing;
 }
 
@@ -259,10 +320,16 @@ const WINANSI_MAP: Record<number, number> = {
   0x0178: 0x9f,
 };
 
+/**
+ * Encodes a WinAnsi-compatible string for Type1 PDF text operators.
+ * Uses code-point iteration so surrogate pairs never become corrupt double blanks.
+ * Note: callers MUST route non-WinAnsi text (Tamil, Hindi, math, arrows, emoji, ₹)
+ * through unicodeSupport.ts canvas fallback before reaching this encoder.
+ */
 export function encodeWinAnsiPdfString(raw: string): string {
   let out = '';
-  for (let i = 0; i < raw.length; i++) {
-    const code = raw.charCodeAt(i);
+  for (const ch of raw) {
+    const code = ch.codePointAt(0) ?? 32;
     if (code === 0x5c) {
       out += '\\\\';
     } else if (code === 0x28) {
@@ -270,7 +337,7 @@ export function encodeWinAnsiPdfString(raw: string): string {
     } else if (code === 0x29) {
       out += '\\)';
     } else if (code >= 0x20 && code <= 0x7e) {
-      out += raw[i];
+      out += ch;
     } else if (code === 0xa0) {
       out += ' ';
     } else if (WINANSI_MAP[code] !== undefined) {
@@ -278,9 +345,10 @@ export function encodeWinAnsiPdfString(raw: string): string {
     } else if (code >= 0xa1 && code <= 0xff) {
       out += '\\' + code.toString(8).padStart(3, '0');
     } else if (code === 0x20b9) {
-      out += 'Rs.'; // INR symbol fallback for Type1 WinAnsi fonts
+      out += 'Rs.'; // Last-resort ASCII fallback when called outside browser DOM fallback
     } else {
-      out += ' ';
+      // Visible replacement marker instead of silently swallowing unknown glyphs
+      out += '?';
     }
   }
   return out;
@@ -354,7 +422,7 @@ export function compositeColor(fg: RgbColor, bg: RgbColor, extraOpacity = 1): Rg
 }
 
 // ---------------------------------------------------------------------------
-// 2D CSS matrix transform helper (skewX, skewY, rotate, scale, translate)
+// 2D CSS matrix transform helpers
 // ---------------------------------------------------------------------------
 export function parseCssMatrix2d(transform: string): [number, number, number, number, number, number] | null {
   if (!transform || transform === 'none') return null;
@@ -452,7 +520,6 @@ function emitRoundedRectPath(
     return `${n2(x)} ${n2(y)} ${n2(w)} ${n2(h)} re ${paintOp}`;
   }
 
-  // Note: PDF Y goes UP, so visual top is (y + h), visual bottom is y.
   const top = y + h;
   const right = x + w;
   const parts: string[] = [];
@@ -512,8 +579,15 @@ function escapePdfMeta(raw: string): string {
 }
 
 function opVerticalBounds(op: VectorOp): { top: number; bottom: number } {
-  if (op.kind === 'rect' || op.kind === 'line' || op.kind === 'image') {
+  if (op.kind === 'rect' || op.kind === 'line') {
     return { top: op.y, bottom: op.y + op.h };
+  }
+  if (op.kind === 'image') {
+    if (!op.transform) return { top: op.y, bottom: op.y + op.h };
+    const { matrix, originX, originY } = op.transform;
+    const pts = computeTransformedQuad(op.x, op.y, op.w, op.h, originX - op.x, originY - op.y, matrix);
+    const ys = pts.map((p) => p.y);
+    return { top: Math.min(...ys), bottom: Math.max(...ys) };
   }
   if (op.kind === 'quad') {
     const ys = op.points.map((p) => p.y);
@@ -533,7 +607,38 @@ function opVerticalBounds(op: VectorOp): { top: number; bottom: number } {
     }
     return Number.isFinite(minY) ? { top: minY, bottom: maxY } : { top: 0, bottom: 0 };
   }
+  if (op.transform) {
+    // Rotated text can sweep vertically up to its width
+    const halfSpan = Math.max(op.boxWidth, op.fontSizePx * 1.5);
+    return { top: op.transform.originY - halfSpan, bottom: op.transform.originY + halfSpan };
+  }
   return { top: op.y - op.fontSizePx, bottom: op.y + op.fontSizePx * 0.35 };
+}
+
+function quantizeOpacityKey(alpha: number): string {
+  const clamped = Math.min(1, Math.max(0.01, alpha));
+  return clamped.toFixed(2);
+}
+
+/**
+ * Converts a CSS 2D matrix [a,b,c,d,e,f] acting around (originX, originY) in Y-down px
+ * into a PDF transformation matrix [A,B,C,D,E,F] acting in Y-up pt.
+ */
+function buildPdfTransformAroundOrigin(
+  matrix: [number, number, number, number, number, number],
+  originXPt: number,
+  originYPt: number,
+  scalePxToPt: number,
+): [number, number, number, number, number, number] {
+  const [a, b, c, d, e, f] = matrix;
+  // Flip Y axis: y_pdf = originYPt - y_rel_pt
+  const A = a;
+  const B = -b;
+  const C = -c;
+  const D = d;
+  const E = originXPt + e * scalePxToPt - (A * originXPt + C * originYPt);
+  const F = originYPt - f * scalePxToPt - (B * originXPt + D * originYPt);
+  return [A, B, C, D, E, F];
 }
 
 function renderOpsToStream(
@@ -542,11 +647,14 @@ function renderOpsToStream(
   scalePxToPt: number,
   pageWPt: number,
   pageHPt: number,
-  offsetTopPt = 0,
-  imageNameMap: Map<VectorImageOp, string> = new Map(),
+  offsetTopPt: number,
+  imageNameMap: Map<VectorImageOp, string>,
+  gsNameMap: Map<string, string>,
+  pageNumber: number,
+  isFixedOverlay: boolean,
+  onTextOverflow?: (item: PdfDiagnosticItem) => void,
 ): string {
   const lines: string[] = [];
-  // White page backdrop + exact page clip box
   lines.push(`q 0 0 ${n2(pageWPt)} ${n2(pageHPt)} re W n`);
 
   let lastFill = '';
@@ -566,120 +674,238 @@ function renderOpsToStream(
     }
   };
 
-  const mapYTop = (yPx: number) => pageHPt - offsetTopPt - (yPx - slice.startY) * scalePxToPt;
+  const mapYTop = (yPx: number) =>
+    isFixedOverlay
+      ? pageHPt - yPx * scalePxToPt
+      : pageHPt - offsetTopPt - (yPx - slice.startY) * scalePxToPt;
+
   const sorted = [...ops].sort((a, b) => a.z - b.z);
 
   for (const op of sorted) {
-    const bounds = opVerticalBounds(op);
-    if (bounds.bottom < slice.startY - 2 || bounds.top > slice.endY + 2) continue;
+    if (!isFixedOverlay) {
+      const bounds = opVerticalBounds(op);
+      if (op.kind === 'text' && !op.transform) {
+        const midY = (bounds.top + bounds.bottom) / 2;
+        if (midY < slice.startY - 0.5 || midY >= slice.endY - 0.5) continue;
+      } else if (op.kind === 'image' && !op.transform && op.h < 120) {
+        const midY = (bounds.top + bounds.bottom) / 2;
+        if (midY < slice.startY - 0.5 || midY >= slice.endY - 0.5) continue;
+      } else {
+        if (bounds.bottom <= slice.startY + 0.5 || bounds.top >= slice.endY - 0.5) continue;
+      }
+    }
+
+    const opAlpha = op.opacity !== undefined && op.opacity < 0.995 ? op.opacity : 1;
+    const gsName = opAlpha < 0.995 ? gsNameMap.get(quantizeOpacityKey(opAlpha)) : undefined;
+    const hasClip = Boolean(op.clipRect && op.clipRect.w > 0.5 && op.clipRect.h > 0.5);
+    const wrapped = Boolean(gsName || hasClip);
+
+    if (wrapped) {
+      lines.push('q');
+      if (hasClip && op.clipRect) {
+        const cx = op.clipRect.x * scalePxToPt;
+        const cw = op.clipRect.w * scalePxToPt;
+        const ch = op.clipRect.h * scalePxToPt;
+        const cy = mapYTop(op.clipRect.y + op.clipRect.h);
+        lines.push(`${n2(cx)} ${n2(cy)} ${n2(cw)} ${n2(ch)} re W n`);
+      }
+      if (gsName) {
+        lines.push(`/${gsName} gs`);
+      }
+      lastFill = '';
+      lastStroke = '';
+    }
 
     if (op.kind === 'rect') {
-      if (op.w <= 0 || op.h <= 0) continue;
-      setFill(op.fill);
-      const xPt = op.x * scalePxToPt;
-      const wPt = op.w * scalePxToPt;
-      const hPt = op.h * scalePxToPt;
-      const yPt = mapYTop(op.y + op.h);
-      const rPt: CornerRadiiPx = {
-        tl: op.radii.tl * scalePxToPt,
-        tr: op.radii.tr * scalePxToPt,
-        br: op.radii.br * scalePxToPt,
-        bl: op.radii.bl * scalePxToPt,
-      };
-      lines.push(emitRoundedRectPath(xPt, yPt, wPt, hPt, rPt, 'f'));
+      if (op.w > 0 && op.h > 0) {
+        setFill(op.fill);
+        const xPt = op.x * scalePxToPt;
+        const wPt = op.w * scalePxToPt;
+        const hPt = op.h * scalePxToPt;
+        const yPt = mapYTop(op.y + op.h);
+        const rPt: CornerRadiiPx = {
+          tl: op.radii.tl * scalePxToPt,
+          tr: op.radii.tr * scalePxToPt,
+          br: op.radii.br * scalePxToPt,
+          bl: op.radii.bl * scalePxToPt,
+        };
+        lines.push(emitRoundedRectPath(xPt, yPt, wPt, hPt, rPt, 'f'));
+      }
     } else if (op.kind === 'quad') {
       setFill(op.fill);
       const pts = op.points.map((p) => `${n2(p.x * scalePxToPt)} ${n2(mapYTop(p.y))}`);
       lines.push(`${pts[0]} m ${pts[1]} l ${pts[2]} l ${pts[3]} l h f`);
     } else if (op.kind === 'line') {
-      if (op.w <= 0 || op.h <= 0) continue;
-      setFill(op.color);
-      lines.push(`${n2(op.x * scalePxToPt)} ${n2(mapYTop(op.y + op.h))} ${n2(op.w * scalePxToPt)} ${n2(op.h * scalePxToPt)} re f`);
-    } else if (op.kind === 'svg-path') {
-      if (!op.commands.length || (!op.fill && !op.stroke)) continue;
-      const pathParts: string[] = [];
-      for (const c of op.commands) {
-        if (c.cmd === 'm') {
-          pathParts.push(`${n2(c.x * scalePxToPt)} ${n2(mapYTop(c.y))} m`);
-        } else if (c.cmd === 'l') {
-          pathParts.push(`${n2(c.x * scalePxToPt)} ${n2(mapYTop(c.y))} l`);
-        } else if (c.cmd === 'c') {
-          pathParts.push(
-            `${n2(c.x1 * scalePxToPt)} ${n2(mapYTop(c.y1))} ${n2(c.x2 * scalePxToPt)} ${n2(mapYTop(c.y2))} ${n2(c.x * scalePxToPt)} ${n2(mapYTop(c.y))} c`,
-          );
-        } else if (c.cmd === 'h') {
-          pathParts.push('h');
+      if (op.w > 0 && op.h > 0) {
+        if (op.dashed || op.dotted) {
+          setStroke(op.color);
+          const isHorizontal = op.w >= op.h;
+          const lw = Math.max(0.4, (isHorizontal ? op.h : op.w) * scalePxToPt);
+          const dash = op.dotted ? `${n2(lw)} ${n2(lw * 2)}` : `${n2(lw * 4)} ${n2(lw * 2.5)}`;
+          const x1 = op.x * scalePxToPt;
+          const x2 = (op.x + op.w) * scalePxToPt;
+          const y1 = mapYTop(op.y + op.h / 2);
+          const y2 = isHorizontal ? y1 : mapYTop(op.y + op.h);
+          const mx = isHorizontal ? x1 : (x1 + x2) / 2;
+          const my = isHorizontal ? y1 : mapYTop(op.y);
+          lines.push(`q ${n2(lw)} w [${dash}] 0 d ${n2(mx)} ${n2(my)} m ${n2(isHorizontal ? x2 : mx)} ${n2(y2)} l S Q`);
+          lastStroke = '';
+        } else {
+          setFill(op.color);
+          lines.push(`${n2(op.x * scalePxToPt)} ${n2(mapYTop(op.y + op.h))} ${n2(op.w * scalePxToPt)} ${n2(op.h * scalePxToPt)} re f`);
         }
       }
-      if (op.fill && op.stroke) {
-        setFill(op.fill);
-        setStroke(op.stroke);
-        const cap = op.strokeLinecap === 'round' ? 1 : op.strokeLinecap === 'square' ? 2 : 0;
-        const join = op.strokeLinejoin === 'round' ? 1 : op.strokeLinejoin === 'bevel' ? 2 : 0;
-        const lw = Math.max(0.2, (op.strokeWidthPx ?? 1) * scalePxToPt);
-        lines.push(`${n2(lw)} w ${cap} J ${join} j ${pathParts.join(' ')} ${op.evenOdd ? 'B*' : 'B'}`);
-      } else if (op.fill) {
-        setFill(op.fill);
-        lines.push(`${pathParts.join(' ')} ${op.evenOdd ? 'f*' : 'f'}`);
-      } else if (op.stroke) {
-        setStroke(op.stroke);
-        const cap = op.strokeLinecap === 'round' ? 1 : op.strokeLinecap === 'square' ? 2 : 0;
-        const join = op.strokeLinejoin === 'round' ? 1 : op.strokeLinejoin === 'bevel' ? 2 : 0;
-        const lw = Math.max(0.2, (op.strokeWidthPx ?? 1) * scalePxToPt);
-        lines.push(`${n2(lw)} w ${cap} J ${join} j ${pathParts.join(' ')} S`);
+    } else if (op.kind === 'svg-path') {
+      if (op.commands.length && (op.fill || op.stroke)) {
+        const pathParts: string[] = [];
+        for (const c of op.commands) {
+          if (c.cmd === 'm') {
+            pathParts.push(`${n2(c.x * scalePxToPt)} ${n2(mapYTop(c.y))} m`);
+          } else if (c.cmd === 'l') {
+            pathParts.push(`${n2(c.x * scalePxToPt)} ${n2(mapYTop(c.y))} l`);
+          } else if (c.cmd === 'c') {
+            pathParts.push(
+              `${n2(c.x1 * scalePxToPt)} ${n2(mapYTop(c.y1))} ${n2(c.x2 * scalePxToPt)} ${n2(mapYTop(c.y2))} ${n2(c.x * scalePxToPt)} ${n2(mapYTop(c.y))} c`,
+            );
+          } else if (c.cmd === 'h') {
+            pathParts.push('h');
+          }
+        }
+        const dashOp =
+          op.strokeDashArrayPx && op.strokeDashArrayPx.length > 0
+            ? `[${op.strokeDashArrayPx.map((d) => n2(Math.max(0.2, d * scalePxToPt))).join(' ')}] 0 d `
+            : '[] 0 d ';
+        if (op.fill && op.stroke) {
+          setFill(op.fill);
+          setStroke(op.stroke);
+          const cap = op.strokeLinecap === 'round' ? 1 : op.strokeLinecap === 'square' ? 2 : 0;
+          const join = op.strokeLinejoin === 'round' ? 1 : op.strokeLinejoin === 'bevel' ? 2 : 0;
+          const lw = Math.max(0.2, (op.strokeWidthPx ?? 1) * scalePxToPt);
+          lines.push(`${n2(lw)} w ${cap} J ${join} j ${dashOp}${pathParts.join(' ')} ${op.evenOdd ? 'B*' : 'B'}`);
+        } else if (op.fill) {
+          setFill(op.fill);
+          lines.push(`${pathParts.join(' ')} ${op.evenOdd ? 'f*' : 'f'}`);
+        } else if (op.stroke) {
+          setStroke(op.stroke);
+          const cap = op.strokeLinecap === 'round' ? 1 : op.strokeLinecap === 'square' ? 2 : 0;
+          const join = op.strokeLinejoin === 'round' ? 1 : op.strokeLinejoin === 'bevel' ? 2 : 0;
+          const lw = Math.max(0.2, (op.strokeWidthPx ?? 1) * scalePxToPt);
+          lines.push(`${n2(lw)} w ${cap} J ${join} j ${dashOp}${pathParts.join(' ')} S`);
+        }
       }
     } else if (op.kind === 'image') {
       const name = imageNameMap.get(op);
-      if (!name || op.w <= 0 || op.h <= 0) continue;
-      const xPt = op.x * scalePxToPt;
-      const wPt = op.w * scalePxToPt;
-      const hPt = op.h * scalePxToPt;
-      const yPt = mapYTop(op.y + op.h);
-      const r = op.radii;
-      const hasClip = r && (r.tl > 0.2 || r.tr > 0.2 || r.br > 0.2 || r.bl > 0.2);
-      if (hasClip && r) {
-        lines.push(
-          `q ${emitRoundedRectPath(xPt, yPt, wPt, hPt, { tl: r.tl * scalePxToPt, tr: r.tr * scalePxToPt, br: r.br * scalePxToPt, bl: r.bl * scalePxToPt }, 'W n')} ${n2(wPt)} 0 0 ${n2(hPt)} ${n2(xPt)} ${n2(yPt)} cm /${name} Do Q`,
-        );
-      } else {
-        lines.push(`q ${n2(wPt)} 0 0 ${n2(hPt)} ${n2(xPt)} ${n2(yPt)} cm /${name} Do Q`);
+      if (name && op.w > 0 && op.h > 0) {
+        const xPt = op.x * scalePxToPt;
+        const wPt = op.w * scalePxToPt;
+        const hPt = op.h * scalePxToPt;
+        const yPt = mapYTop(op.y + op.h);
+        const r = op.radii;
+        const hasRadiusClip = r && (r.tl > 0.2 || r.tr > 0.2 || r.br > 0.2 || r.bl > 0.2);
+
+        if (op.transform) {
+          const originXPt = op.transform.originX * scalePxToPt;
+          const originYPt = mapYTop(op.transform.originY);
+          const [A, B, C, D, E, F] = buildPdfTransformAroundOrigin(
+            op.transform.matrix,
+            originXPt,
+            originYPt,
+            scalePxToPt,
+          );
+          lines.push(
+            `q ${n2(A)} ${n2(B)} ${n2(C)} ${n2(D)} ${n2(E)} ${n2(F)} cm ${n2(wPt)} 0 0 ${n2(hPt)} ${n2(xPt)} ${n2(yPt)} cm /${name} Do Q`,
+          );
+        } else if (hasRadiusClip && r) {
+          lines.push(
+            `q ${emitRoundedRectPath(xPt, yPt, wPt, hPt, { tl: r.tl * scalePxToPt, tr: r.tr * scalePxToPt, br: r.br * scalePxToPt, bl: r.bl * scalePxToPt }, 'W n')} ${n2(wPt)} 0 0 ${n2(hPt)} ${n2(xPt)} ${n2(yPt)} cm /${name} Do Q`,
+          );
+        } else {
+          lines.push(`q ${n2(wPt)} 0 0 ${n2(hPt)} ${n2(xPt)} ${n2(yPt)} cm /${name} Do Q`);
+        }
+        lastFill = '';
+        lastStroke = '';
       }
-      // Reset cached fill/stroke after graphics state pop just in case
-      lastFill = '';
-      lastStroke = '';
     } else if (op.kind === 'text') {
       const cleaned = op.text;
-      if (!cleaned.trim()) continue;
-      setFill(op.color);
-      const fontSizePt = op.fontSizePx * scalePxToPt;
-      const tcPt = op.letterSpacingPx * scalePxToPt;
-      const pdfWidthPt = measurePdfTextWidth(cleaned, op.fontKey, fontSizePt, tcPt);
-      const boxWPt = Math.max(1, op.boxWidth * scalePxToPt);
+      if (cleaned.trim()) {
+        setFill(op.color);
+        const fontSizePt = op.fontSizePx * scalePxToPt;
+        const tcPt = op.letterSpacingPx * scalePxToPt;
+        const pdfWidthPt = measurePdfTextWidth(cleaned, op.fontKey, fontSizePt, tcPt);
+        const boxWPt = Math.max(1, op.boxWidth * scalePxToPt);
 
-      // Lock Helvetica width cleanly to the DOM Range box so inline spans never collide or overflow badges
-      let tz = 100;
-      if (boxWPt > 4 && pdfWidthPt > boxWPt * 1.005) {
-        tz = Math.max(76, (boxWPt / pdfWidthPt) * 100);
+        // Lock Helvetica metrics cleanly to DOM Range box so right-aligned & narrow cells never collide or clip
+        let tz = 100;
+        if (boxWPt > 4 && pdfWidthPt > boxWPt * 1.005) {
+          tz = Math.max(68, (boxWPt / pdfWidthPt) * 100);
+        }
+        const effectiveWPt = pdfWidthPt * (tz / 100);
+
+        let xPt = op.x * scalePxToPt;
+        if (op.textAlign === 'right') {
+          const rightAnchorPt = (op.x + op.boxWidth) * scalePxToPt;
+          const clampedRightPt = Math.min(pageWPt - 2, rightAnchorPt);
+          xPt = clampedRightPt - effectiveWPt;
+          if (op.containerLeftPx !== undefined) {
+            xPt = Math.max(op.containerLeftPx * scalePxToPt, xPt);
+          }
+        } else if (op.textAlign === 'center') {
+          xPt = (op.x + op.boxWidth / 2) * scalePxToPt - effectiveWPt / 2;
+        }
+
+        // Clamp non-rotated text slightly overflowing right edge ONLY for diagnostics (report truthfully)
+        if (!op.transform && onTextOverflow) {
+          if (xPt + effectiveWPt > pageWPt + 1.5 || xPt < -1.5) {
+            onTextOverflow({
+              severity: 'error',
+              category: 'clipping',
+              pageNumber,
+              message: `Text extends beyond page boundary: "${cleaned.slice(0, 42)}${cleaned.length > 42 ? '…' : ''}"`,
+              details: `Span x=${xPt.toFixed(1)}..${(xPt + effectiveWPt).toFixed(1)} pt vs page width ${pageWPt.toFixed(1)} pt`,
+            });
+          } else if (op.containerRightPx !== undefined && xPt + effectiveWPt > op.containerRightPx * scalePxToPt + 3) {
+            onTextOverflow({
+              severity: 'warning',
+              category: 'overflow',
+              pageNumber,
+              message: `Text slightly overflows container width: "${cleaned.slice(0, 42)}${cleaned.length > 42 ? '…' : ''}"`,
+            });
+          }
+        }
+
+        const yPt = mapYTop(op.y);
+        const encoded = encodeWinAnsiPdfString(cleaned);
+        const tcOp = Math.abs(tcPt) > 0.02 ? ` ${n2(tcPt)} Tc` : '';
+        const tzOp = tz < 99.8 ? ` ${n2(tz)} Tz` : '';
+        const resetTc = Math.abs(tcPt) > 0.02 ? ' 0 Tc' : '';
+        const resetTz = tz < 99.8 ? ' 100 Tz' : '';
+
+        if (op.transform) {
+          const originXPt = op.transform.originX * scalePxToPt;
+          const originYPt = mapYTop(op.transform.originY);
+          const [A, B, C, D, E, F] = buildPdfTransformAroundOrigin(
+            op.transform.matrix,
+            originXPt,
+            originYPt,
+            scalePxToPt,
+          );
+          lines.push(
+            `q ${n2(A)} ${n2(B)} ${n2(C)} ${n2(D)} ${n2(E)} ${n2(F)} cm BT /${op.fontKey} ${n2(fontSizePt)} Tf${tcOp}${tzOp} 1 0 0 1 ${n2(xPt)} ${n2(yPt)} Tm (${encoded}) Tj${resetTc}${resetTz} ET Q`,
+          );
+          lastFill = '';
+          lastStroke = '';
+        } else {
+          lines.push(
+            `BT /${op.fontKey} ${n2(fontSizePt)} Tf${tcOp}${tzOp} 1 0 0 1 ${n2(xPt)} ${n2(yPt)} Tm (${encoded}) Tj${resetTc}${resetTz} ET`,
+          );
+        }
       }
-      const effectiveWPt = pdfWidthPt * (tz / 100);
+    }
 
-      let xPt = op.x * scalePxToPt;
-      if (op.textAlign === 'right') {
-        xPt = (op.x + op.boxWidth) * scalePxToPt - effectiveWPt;
-      } else if (op.textAlign === 'center') {
-        xPt = (op.x + op.boxWidth / 2) * scalePxToPt - effectiveWPt / 2;
-      }
-
-      const yPt = mapYTop(op.y);
-      const encoded = encodeWinAnsiPdfString(cleaned);
-      const tcOp = Math.abs(tcPt) > 0.02 ? ` ${n2(tcPt)} Tc` : '';
-      const tzOp = tz < 99.8 ? ` ${n2(tz)} Tz` : '';
-      const resetTc = Math.abs(tcPt) > 0.02 ? ' 0 Tc' : '';
-      const resetTz = tz < 99.8 ? ' 100 Tz' : '';
-
-      lines.push(
-        `BT /${op.fontKey} ${n2(fontSizePt)} Tf${tcOp}${tzOp} 1 0 0 1 ${n2(xPt)} ${n2(yPt)} Tm (${encoded}) Tj${resetTc}${resetTz} ET`,
-      );
+    if (wrapped) {
+      lines.push('Q');
+      lastFill = '';
+      lastStroke = '';
     }
   }
 
@@ -688,8 +914,10 @@ function renderOpsToStream(
 }
 
 /**
- * Compiles a VectorScene into a compact, 100% selectable, zero-dependency PDF 1.4 binary.
- * Supports pure vector shapes, inline SVG vector paths, and embedded JPEG logo/image XObjects.
+ * Compiles a VectorScene into a compact, standards-compliant PDF 1.4 binary.
+ * Supports pure vector shapes, inline SVG vector paths, ExtGState alpha opacity,
+ * rotated watermarks, fixed per-page overlays, JPEG logos, and lossless FlateDecode
+ * RGB + /SMask alpha XObjects for multilingual Unicode text & full-color emoji.
  */
 export function buildVectorPdfBinary(
   scene: VectorScene,
@@ -697,7 +925,7 @@ export function buildVectorPdfBinary(
   config: PdfConfig,
   durationMs = 0,
 ): PdfGenerationResult {
-  if (!scene.ops.length) {
+  if (!scene.ops.length && !(scene.fixedOps && scene.fixedOps.length)) {
     throw new PdfRenderError('Cannot build vector PDF from an empty scene.');
   }
 
@@ -705,11 +933,40 @@ export function buildVectorPdfBinary(
   const pageHPt = geometry.heightPt;
   const scalePxToPt = pageWPt / Math.max(1, scene.widthPx);
   const pageHeightPx = pageHPt / scalePxToPt;
+  const topHeaderPadPx = Math.max(0, geometry.marginMm.top * (72 / 25.4) * 0.45) / scalePxToPt;
+  const bottomSafePadPx = Math.max(0, geometry.marginMm.bottom * (72 / 25.4) * 0.35) / scalePxToPt;
 
-  const slices = computeSmartPageSlices(scene.heightPx, pageHeightPx, scene.avoidBoxes);
+  const sliceResult = computeEnhancedPageSlices({
+    totalHeightPx: scene.heightPx,
+    pageHeightPx,
+    avoidBoxes: scene.avoidBoxes,
+    explicitBreaks: scene.explicitBreaks,
+    headingBoxes: scene.headingBoxes,
+    repeatingHeaders: scene.repeatingHeaders.map((th) => ({
+      tableTop: th.tableTop,
+      tableBottom: th.tableBottom,
+      headerHeight: th.headerHeight,
+    })),
+    repeatTableHeaders: config.pagination.repeatTableHeaders,
+    keepHeadingsWithNext: config.pagination.keepHeadingsWithNext,
+    topHeaderPadPx,
+    bottomSafePadPx,
+  });
+
+  const slices = sliceResult.slices;
+  const allOpsForRegistration: VectorOp[] = [
+    ...scene.ops,
+    ...(scene.fixedOps ?? []),
+    ...scene.repeatingHeaders.flatMap((th) => th.ops),
+  ];
+
   const usedFonts = new Set<PdfBaseFontKey>();
-  for (const op of scene.ops) {
+  const usedOpacities = new Set<string>();
+  for (const op of allOpsForRegistration) {
     if (op.kind === 'text') usedFonts.add(op.fontKey);
+    if (op.opacity !== undefined && op.opacity < 0.995) {
+      usedOpacities.add(quantizeOpacityKey(op.opacity));
+    }
   }
   if (usedFonts.size === 0) usedFonts.add('F1');
 
@@ -736,42 +993,96 @@ export function buildVectorPdfBinary(
     fontObjIds.set(key, id);
   }
 
-  // Register unique image XObjects (lossless JPEG DCTDecode streams)
+  // Register PDF 1.4 ExtGState alpha dictionaries for crisp true opacity (watermarks, overlays)
+  const gsNameMap = new Map<string, string>();
+  const gsEntries: string[] = [];
+  let gsIdx = 1;
+  for (const alphaKey of usedOpacities) {
+    const name = `GS${gsIdx++}`;
+    gsNameMap.set(alphaKey, name);
+    const id = addObj(`<< /Type /ExtGState /ca ${alphaKey} /CA ${alphaKey} >>`);
+    gsEntries.push(`/${name} ${id} 0 R`);
+  }
+
+  // Register unique image XObjects (JPEG DCTDecode or lossless FlateDecode RGB + /SMask alpha)
   const imageNameMap = new Map<VectorImageOp, string>();
   const xObjEntries: string[] = [];
   let imgIdx = 1;
   const collectImageOp = (op: VectorOp) => {
     if (op.kind !== 'image' || imageNameMap.has(op)) return;
-    const name = `Im${imgIdx++}`;
-    imageNameMap.set(op, name);
-    const hdr = str(
-      `<< /Type /XObject /Subtype /Image /Width ${op.pixelWidth} /Height ${op.pixelHeight} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${op.jpegBytes.length} >>\nstream\n`,
-    );
-    const id = addObj(concatBytes([hdr, op.jpegBytes, str('\nendstream')]));
-    xObjEntries.push(`/${name} ${id} 0 R`);
+    if (op.jpegBytes && op.jpegBytes.length > 0) {
+      const name = `Im${imgIdx++}`;
+      imageNameMap.set(op, name);
+      const hdr = str(
+        `<< /Type /XObject /Subtype /Image /Width ${op.pixelWidth} /Height ${op.pixelHeight} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${op.jpegBytes.length} >>\nstream\n`,
+      );
+      const id = addObj(concatBytes([hdr, op.jpegBytes, str('\nendstream')]));
+      xObjEntries.push(`/${name} ${id} 0 R`);
+    } else if (op.rgbFlateBytes && op.rgbFlateBytes.length > 0) {
+      let smaskRef = '';
+      if (op.alphaFlateBytes && op.alphaFlateBytes.length > 0) {
+        const smaskHdr = str(
+          `<< /Type /XObject /Subtype /Image /Width ${op.pixelWidth} /Height ${op.pixelHeight} /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode /Length ${op.alphaFlateBytes.length} >>\nstream\n`,
+        );
+        const smaskId = addObj(concatBytes([smaskHdr, op.alphaFlateBytes, str('\nendstream')]));
+        smaskRef = ` /SMask ${smaskId} 0 R`;
+      }
+      const name = `Im${imgIdx++}`;
+      imageNameMap.set(op, name);
+      const hdr = str(
+        `<< /Type /XObject /Subtype /Image /Width ${op.pixelWidth} /Height ${op.pixelHeight} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode${smaskRef} /Length ${op.rgbFlateBytes.length} >>\nstream\n`,
+      );
+      const id = addObj(concatBytes([hdr, op.rgbFlateBytes, str('\nendstream')]));
+      xObjEntries.push(`/${name} ${id} 0 R`);
+    }
   };
-  for (const op of scene.ops) collectImageOp(op);
-  for (const th of scene.repeatingHeaders) {
-    for (const op of th.ops) collectImageOp(op);
-  }
+  for (const op of allOpsForRegistration) collectImageOp(op);
 
   const fontDict = Array.from(fontObjIds.entries())
     .map(([k, id]) => `/${k} ${id} 0 R`)
     .join(' ');
   const xObjectDict = xObjEntries.length > 0 ? ` /XObject << ${xObjEntries.join(' ')} >>` : '';
+  const extGStateDict = gsEntries.length > 0 ? ` /ExtGState << ${gsEntries.join(' ')} >>` : '';
 
   const pageIds: number[] = [];
   let repeatedHeadersCount = 0;
+  const runtimeIssues: PdfDiagnosticItem[] = [];
+  const fixedOps = scene.fixedOps ?? [];
+  const fixedBgOps = fixedOps.filter((o) => o.z < 5000);
+  const fixedFgOps = fixedOps.filter((o) => o.z >= 5000);
 
   slices.forEach((slice, pageIdx) => {
-    let offsetTopPt = 0;
+    const pageNumber = pageIdx + 1;
     const streamParts: string[] = [];
 
-    // Automatic repeating <thead> on continuation pages when a table spans across the break
-    if (pageIdx > 0 && config.pagination.repeatTableHeaders) {
-      const spanning = scene.repeatingHeaders.find(
-        (th) => th.tableTop < slice.startY - th.headerHeight && th.tableBottom > slice.startY + 12,
+    // 1. Low-z fixed background layers / behind-content watermarks
+    if (fixedBgOps.length > 0) {
+      streamParts.push(
+        renderOpsToStream(fixedBgOps, slice, scalePxToPt, pageWPt, pageHPt, 0, imageNameMap, gsNameMap, pageNumber, true),
       );
+    }
+
+    // 2. Main page content slice (offset down when repeating <thead> space is reserved)
+    const offsetTopPt = pageIdx > 0 && slice.repeatingHeaderIndex !== undefined ? slice.reservedTopPx * scalePxToPt : 0;
+    streamParts.push(
+      renderOpsToStream(
+        scene.ops,
+        slice,
+        scalePxToPt,
+        pageWPt,
+        pageHPt,
+        offsetTopPt,
+        imageNameMap,
+        gsNameMap,
+        pageNumber,
+        false,
+        (issue) => runtimeIssues.push(issue),
+      ),
+    );
+
+    // 3. Repeating <thead> drawn AFTER main slice so body/table background fills never obscure it
+    if (pageIdx > 0 && slice.repeatingHeaderIndex !== undefined) {
+      const spanning = scene.repeatingHeaders[slice.repeatingHeaderIndex];
       if (spanning) {
         repeatedHeadersCount += 1;
         const headerSlice: PageSlice = {
@@ -779,21 +1090,35 @@ export function buildVectorPdfBinary(
           endY: spanning.headerTop + spanning.headerHeight,
           height: spanning.headerHeight,
         };
-        const topPadPt = geometry.marginMm.top * (72 / 25.4) * 0.5;
+        const topPadPt = topHeaderPadPx * scalePxToPt;
         streamParts.push(
-          renderOpsToStream(spanning.ops, headerSlice, scalePxToPt, pageWPt, pageHPt, topPadPt, imageNameMap),
+          renderOpsToStream(
+            spanning.ops,
+            headerSlice,
+            scalePxToPt,
+            pageWPt,
+            pageHPt,
+            topPadPt,
+            imageNameMap,
+            gsNameMap,
+            pageNumber,
+            false,
+          ),
         );
-        offsetTopPt = topPadPt + spanning.headerHeight * scalePxToPt + 2;
       }
     }
 
-    streamParts.push(
-      renderOpsToStream(scene.ops, slice, scalePxToPt, pageWPt, pageHPt, offsetTopPt, imageNameMap),
-    );
+    // 4. High-z fixed overlays / foreground watermarks stamped cleanly on every page
+    if (fixedFgOps.length > 0) {
+      streamParts.push(
+        renderOpsToStream(fixedFgOps, slice, scalePxToPt, pageWPt, pageHPt, 0, imageNameMap, gsNameMap, pageNumber, true),
+      );
+    }
+
     const stream = streamParts.join('\n');
     const contentId = addObj(`<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`);
     const pageId = addObj(
-      `<< /Type /Page /Parent ${pagesId} 0 R /MediaBox [0 0 ${pageWPt} ${pageHPt}] /Resources << /Font << ${fontDict} >>${xObjectDict} >> /Contents ${contentId} 0 R >>`,
+      `<< /Type /Page /Parent ${pagesId} 0 R /MediaBox [0 0 ${pageWPt} ${pageHPt}] /Resources << /Font << ${fontDict} >>${xObjectDict}${extGStateDict} >> /Contents ${contentId} 0 R >>`,
     );
     pageIds.push(pageId);
   });
@@ -825,9 +1150,36 @@ export function buildVectorPdfBinary(
   chunks.push(str(xref + trailer));
 
   const bytes = concatBytes(chunks);
-
   const safeFilename = config.filename.endsWith('.pdf') ? config.filename : `${config.filename}.pdf`;
   const base64 = uint8ToBase64(bytes);
+
+  // Merge scene diagnostics + binary stream diagnostics cleanly
+  const sceneDiag = scene.diagnostics;
+  const combinedIssues: PdfDiagnosticItem[] = [...(sceneDiag?.issues ?? []), ...runtimeIssues];
+  if (sliceResult.splitOversizedBlocks > 0) {
+    combinedIssues.push({
+      severity: 'warning',
+      category: 'page-break',
+      message: `${sliceResult.splitOversizedBlocks} block(s) taller than one page were split to prevent content loss.`,
+    });
+  }
+  const overflowWarnings = combinedIssues
+    .filter((i) => i.category === 'overflow' || i.category === 'clipping')
+    .map((i) => (i.pageNumber ? `P${i.pageNumber}: ${i.message}` : i.message));
+  const extraClippingCount = runtimeIssues.filter((i) => i.category === 'clipping').length;
+  const extraOverflowCount = runtimeIssues.filter((i) => i.category === 'overflow').length;
+
+  const embeddedBaseFonts = Array.from(usedFonts).map((k) => BASE_FONT_NAMES[k]);
+  const fontStatus: FontDiagnostics = sceneDiag?.fontStatus
+    ? { ...sceneDiag.fontStatus, embeddedBaseFonts }
+    : {
+        embeddedBaseFonts,
+        fallbackRasterizedRuns: 0,
+        webFontsLoaded: [],
+        failedWebFonts: [],
+        backendNote:
+          'Standard Latin text uses PDF Type1 WinAnsi vector fonts. Complex scripts/symbols/emoji require browser fallback rasterization.',
+      };
 
   const result: PdfGenerationResult = {
     bytes,
@@ -838,12 +1190,23 @@ export function buildVectorPdfBinary(
     geometry,
     diagnostics: {
       pageCount: pageIds.length,
-      preventedSplits: scene.avoidBoxes.length,
+      preventedSplits: sliceResult.preventedSplits,
       repeatedTableHeaders: repeatedHeadersCount,
-      orphanHeadingFixes: 0,
-      explicitBreaks: 0,
-      overflowWarnings: [],
+      orphanHeadingFixes: sliceResult.orphanHeadingFixes,
+      explicitBreaks: sliceResult.explicitBreaksApplied,
+      splitOversizedBlocks: sliceResult.splitOversizedBlocks,
+      overflowWarnings,
       averageFillPercent: Math.min(100, Math.round((scene.heightPx / (pageIds.length * pageHeightPx)) * 100)),
+      pageDimensionsMm: { width: geometry.widthMm, height: geometry.heightMm },
+      marginsMm: sceneDiag?.marginsMm ?? { ...geometry.marginMm },
+      printableWidthMm: sceneDiag?.printableWidthMm ?? geometry.contentWidthMm,
+      horizontalOverflowCount: (sceneDiag?.horizontalOverflowCount ?? 0) + extraOverflowCount + extraClippingCount,
+      verticalClippingCount: sceneDiag?.verticalClippingCount ?? 0,
+      issues: combinedIssues,
+      missingGlyphs: sceneDiag?.missingGlyphs ?? [],
+      fontStatus,
+      unsupportedCss: sceneDiag?.unsupportedCss ?? [],
+      mediaWarnings: sceneDiag?.mediaWarnings ?? [],
     },
     base64,
     dataUrl: `data:application/pdf;base64,${base64}`,

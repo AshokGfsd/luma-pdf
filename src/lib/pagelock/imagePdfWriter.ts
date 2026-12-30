@@ -66,6 +66,205 @@ export function computeSmartPageSlices(
   return slices;
 }
 
+export interface RepeatingHeaderMeta {
+  tableTop: number;
+  tableBottom: number;
+  headerHeight: number;
+}
+
+export interface EnhancedPageSliceOptions {
+  totalHeightPx: number;
+  pageHeightPx: number;
+  avoidBoxes?: Array<{ top: number; bottom: number }>;
+  explicitBreaks?: number[];
+  headingBoxes?: Array<{ top: number; bottom: number; nextTop?: number }>;
+  repeatingHeaders?: RepeatingHeaderMeta[];
+  repeatTableHeaders?: boolean;
+  keepHeadingsWithNext?: boolean;
+  topHeaderPadPx?: number;
+  bottomSafePadPx?: number;
+  singlePageToleranceRatio?: number;
+}
+
+export interface EnhancedPageSliceResult {
+  slices: Array<PageSlice & { reservedTopPx: number; repeatingHeaderIndex?: number }>;
+  explicitBreaksApplied: number;
+  preventedSplits: number;
+  orphanHeadingFixes: number;
+  splitOversizedBlocks: number;
+}
+
+/**
+ * Enhanced multi-page slicer honoring CSS break-before / break-after / break-inside,
+ * legacy page-break-*, orphan heading avoidance, repeating <thead> height reservation
+ * (so continuation-page rows are never pushed past the bottom clip boundary), and
+ * intelligent splitting of blocks taller than a single page without losing content.
+ */
+export function computeEnhancedPageSlices(opts: EnhancedPageSliceOptions): EnhancedPageSliceResult {
+  const {
+    totalHeightPx,
+    pageHeightPx,
+    avoidBoxes = [],
+    explicitBreaks = [],
+    headingBoxes = [],
+    repeatingHeaders = [],
+    repeatTableHeaders = true,
+    keepHeadingsWithNext = true,
+    topHeaderPadPx = 0,
+    bottomSafePadPx = 0,
+    singlePageToleranceRatio = 0.04,
+  } = opts;
+
+  if (!Number.isFinite(totalHeightPx) || totalHeightPx <= 0 || !Number.isFinite(pageHeightPx) || pageHeightPx <= 0) {
+    return {
+      slices: [{ startY: 0, endY: Math.max(1, pageHeightPx), height: Math.max(1, pageHeightPx), reservedTopPx: 0 }],
+      explicitBreaksApplied: 0,
+      preventedSplits: 0,
+      orphanHeadingFixes: 0,
+      splitOversizedBlocks: 0,
+    };
+  }
+
+  const usableBreaks = Array.from(
+    new Set(
+      explicitBreaks
+        .map((y) => Math.round(y))
+        .filter((y) => Number.isFinite(y) && y > 16 && y < totalHeightPx - 16),
+    ),
+  ).sort((a, b) => a - b);
+
+  // Fast single-page clamp when no explicit breaks exist
+  if (usableBreaks.length === 0 && totalHeightPx <= pageHeightPx * (1 + singlePageToleranceRatio)) {
+    return {
+      slices: [{ startY: 0, endY: totalHeightPx, height: totalHeightPx, reservedTopPx: 0 }],
+      explicitBreaksApplied: 0,
+      preventedSplits: 0,
+      orphanHeadingFixes: 0,
+      splitOversizedBlocks: 0,
+    };
+  }
+
+  const slices: Array<PageSlice & { reservedTopPx: number; repeatingHeaderIndex?: number }> = [];
+  let cursor = 0;
+  let explicitBreaksApplied = 0;
+  let preventedSplits = 0;
+  let orphanHeadingFixes = 0;
+  let splitOversizedBlocks = 0;
+  const maxPagesGuard = Math.max(20, Math.ceil(totalHeightPx / Math.max(100, pageHeightPx)) * 3 + usableBreaks.length + 5);
+
+  while (cursor < totalHeightPx && slices.length < maxPagesGuard) {
+    const remaining = totalHeightPx - cursor;
+    // Absorb tiny trailing slivers (< 2.5% of page height) to avoid blank trailing pages
+    if (slices.length > 0 && remaining <= pageHeightPx * 0.025) {
+      const prev = slices[slices.length - 1];
+      if (prev.height + remaining <= pageHeightPx * 1.03) {
+        prev.endY = totalHeightPx;
+        prev.height = prev.endY - prev.startY;
+      }
+      break;
+    }
+
+    // Reserve vertical space for repeating <thead> on continuation pages so rows are NEVER pushed off-page
+    let reservedTopPx = 0;
+    let repeatingHeaderIndex: number | undefined;
+    if (slices.length > 0 && repeatTableHeaders && repeatingHeaders.length > 0) {
+      const matchIdx = repeatingHeaders.findIndex(
+        (th) => th.tableTop < cursor - th.headerHeight && th.tableBottom > cursor + 12,
+      );
+      if (matchIdx >= 0) {
+        const th = repeatingHeaders[matchIdx];
+        const candidateReserve = topHeaderPadPx + th.headerHeight + 4;
+        if (candidateReserve < pageHeightPx * 0.45) {
+          reservedTopPx = candidateReserve;
+          repeatingHeaderIndex = matchIdx;
+        }
+      }
+    }
+
+    const effectivePageHeight = Math.max(
+      pageHeightPx * 0.45,
+      pageHeightPx - reservedTopPx - (slices.length > 0 ? bottomSafePadPx : 0),
+    );
+    let nextEnd = Math.min(totalHeightPx, cursor + effectivePageHeight);
+    let forcedByExplicitBreak = false;
+
+    // 1. Honor explicit break-before / break-after / page-break-* inside current slice
+    const explicitBreak = usableBreaks.find((by) => by > cursor + 12 && by <= nextEnd + 1);
+    if (explicitBreak !== undefined) {
+      nextEnd = explicitBreak;
+      forcedByExplicitBreak = true;
+      explicitBreaksApplied += 1;
+    }
+
+    // 2. Keep headings glued to following content (orphan heading protection)
+    if (!forcedByExplicitBreak && nextEnd < totalHeightPx && keepHeadingsWithNext && headingBoxes.length > 0) {
+      const orphanHeading = headingBoxes.find((h) => {
+        const hHeight = h.bottom - h.top;
+        const nextAnchor = h.nextTop !== undefined ? h.nextTop + Math.min(48, hHeight * 1.4) : h.bottom + 42;
+        return (
+          h.top > cursor + effectivePageHeight * 0.45 &&
+          h.top < nextEnd &&
+          nextAnchor > nextEnd + 2 &&
+          nextAnchor - h.top < effectivePageHeight * 0.55
+        );
+      });
+      if (orphanHeading) {
+        nextEnd = Math.floor(orphanHeading.top);
+        orphanHeadingFixes += 1;
+      }
+    }
+
+    // 3. Avoid slicing through break-inside: avoid cards, rows, signatures, and summary blocks
+    if (!forcedByExplicitBreak && nextEnd < totalHeightPx && avoidBoxes.length > 0) {
+      // Pick the topmost straddling avoid box that can physically fit on a page
+      const straddlers = avoidBoxes
+        .filter((b) => {
+          const boxH = b.bottom - b.top;
+          if (b.top < nextEnd - 3 && b.bottom > nextEnd + 2) {
+            if (boxH >= pageHeightPx * 0.92) {
+              // Oversized block cannot physically fit on one page — allow intelligent split without losing content
+              splitOversizedBlocks += 1;
+              return false;
+            }
+            return b.top > cursor + effectivePageHeight * 0.25;
+          }
+          return false;
+        })
+        .sort((a, b) => a.top - b.top);
+
+      if (straddlers.length > 0) {
+        nextEnd = Math.floor(straddlers[0].top);
+        preventedSplits += 1;
+      }
+    }
+
+    // Guarantee strict forward progress
+    if (nextEnd <= cursor + 1) {
+      nextEnd = Math.min(totalHeightPx, cursor + effectivePageHeight);
+    }
+
+    // Skip blank trailing page if remaining slice would be empty whitespace
+    if (nextEnd - cursor > 1) {
+      slices.push({
+        startY: cursor,
+        endY: nextEnd,
+        height: nextEnd - cursor,
+        reservedTopPx,
+        repeatingHeaderIndex,
+      });
+    }
+    cursor = nextEnd;
+  }
+
+  return {
+    slices,
+    explicitBreaksApplied,
+    preventedSplits,
+    orphanHeadingFixes,
+    splitOversizedBlocks,
+  };
+}
+
 function uint8ToBase64(bytes: Uint8Array): string {
   if (typeof btoa === 'function') {
     let binary = '';

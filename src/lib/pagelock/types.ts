@@ -159,6 +159,45 @@ export interface PaginatedPage {
   hasFooter: boolean;
 }
 
+export type PdfDiagnosticSeverity = 'error' | 'warning' | 'unsupported' | 'undetectable';
+
+export type PdfDiagnosticCategory =
+  | 'glyph'
+  | 'font'
+  | 'overflow'
+  | 'clipping'
+  | 'svg'
+  | 'image'
+  | 'css'
+  | 'page-break'
+  | 'header-footer'
+  | 'watermark';
+
+export interface PdfDiagnosticItem {
+  severity: PdfDiagnosticSeverity;
+  category: PdfDiagnosticCategory;
+  message: string;
+  pageNumber?: number;
+  details?: string;
+}
+
+export interface MissingGlyphEntry {
+  char: string;
+  codePoint: string;
+  script: string;
+  count: number;
+  renderedViaFallback: boolean;
+  isEmoji?: boolean;
+}
+
+export interface FontDiagnostics {
+  embeddedBaseFonts: string[];
+  fallbackRasterizedRuns: number;
+  webFontsLoaded: string[];
+  failedWebFonts: string[];
+  backendNote?: string;
+}
+
 export interface PaginationDiagnostics {
   pageCount: number;
   preventedSplits: number;
@@ -167,6 +206,17 @@ export interface PaginationDiagnostics {
   explicitBreaks: number;
   overflowWarnings: string[];
   averageFillPercent: number;
+  pageDimensionsMm?: { width: number; height: number };
+  marginsMm?: MarginBox;
+  printableWidthMm?: number;
+  horizontalOverflowCount?: number;
+  verticalClippingCount?: number;
+  splitOversizedBlocks?: number;
+  issues?: PdfDiagnosticItem[];
+  missingGlyphs?: MissingGlyphEntry[];
+  fontStatus?: FontDiagnostics;
+  unsupportedCss?: string[];
+  mediaWarnings?: string[];
 }
 
 export interface PaginationResult {

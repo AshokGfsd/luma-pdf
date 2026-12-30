@@ -14,12 +14,14 @@
 import {
   compositeColor,
   parseCssColor,
+  type ClipRectPx,
   type CornerRadiiPx,
   type PdfPathCmd,
   type RgbColor,
   type VectorImageOp,
   type VectorSvgPathOp,
 } from './vectorPdfCore';
+import { canvasToFlateRgba } from './unicodeSupport';
 
 const KAPPA = 0.55228475;
 
@@ -399,9 +401,35 @@ function parseSvgPaintColor(raw: string | null | undefined, currentColor: RgbCol
   return parseCssColor(raw) ?? undefined;
 }
 
+function getAccumulatedSvgAncestorOpacity(node: Element, svgRoot: SVGSVGElement, win: Window): number {
+  let acc = 1;
+  let cur: Element | null = node.parentElement;
+  while (cur && cur !== svgRoot) {
+    const cs = win.getComputedStyle(cur);
+    const val = parseFloat(cs.opacity);
+    if (!Number.isNaN(val)) {
+      acc *= Math.min(1, Math.max(0, val));
+    }
+    cur = cur.parentElement;
+  }
+  return acc;
+}
+
+function parseDashArray(raw: string | null | undefined, strokeScale: number): number[] | undefined {
+  if (!raw || raw === 'none') return undefined;
+  const nums = raw
+    .trim()
+    .split(/[\s,]+/)
+    .map((s) => parseFloat(s))
+    .filter((n) => Number.isFinite(n) && n >= 0);
+  if (!nums.length || nums.every((n) => n === 0)) return undefined;
+  return nums.map((n) => n * strokeScale);
+}
+
 /**
  * Extracts inline <svg> as pure native PDF vector paths when possible,
- * or falls back to a crisp 3x raster JPEG XObject if complex gradients/filters/masks exist.
+ * or falls back to a crisp transparent FlateDecode/SMask raster XObject if
+ * complex gradients/filters/masks/<text> exist. Always clips to SVG bounds.
  */
 export async function extractSvgOps(
   svgEl: SVGSVGElement,
@@ -409,28 +437,56 @@ export async function extractSvgOps(
   effectiveBg: RgbColor,
   accumulatedOpacity: number,
   nextZ: () => number,
+  options?: {
+    clipRect?: ClipRectPx;
+    onWarning?: (message: string) => void;
+    transform?: { matrix: [number, number, number, number, number, number]; originX: number; originY: number };
+    localBox?: { x: number; y: number; w: number; h: number };
+  },
 ): Promise<Array<VectorSvgPathOp | VectorImageOp>> {
   const rect = svgEl.getBoundingClientRect();
-  if (rect.width < 1 || rect.height < 1) return [];
+  const box = options?.localBox ?? { x: rect.left, y: rect.top, w: rect.width, h: rect.height };
+  if (box.w < 1 || box.h < 1) return [];
 
-  // Complex SVG effects fall back cleanly to crisp 3x raster JPEG composited over effectiveBg
+  const csSvg = win.getComputedStyle(svgEl);
+  const svgClip: ClipRectPx = options?.clipRect
+    ? {
+        x: Math.max(box.x, options.clipRect.x),
+        y: Math.max(box.y, options.clipRect.y),
+        w: Math.max(0, Math.min(box.x + box.w, options.clipRect.x + options.clipRect.w) - Math.max(box.x, options.clipRect.x)),
+        h: Math.max(0, Math.min(box.y + box.h, options.clipRect.y + options.clipRect.h) - Math.max(box.y, options.clipRect.y)),
+      }
+    : { x: box.x, y: box.y, w: box.w, h: box.h };
+
+  // Complex SVG effects (<text>, gradients, filters, masks, patterns, images) or rotated SVGs
+  // fall back cleanly to crisp 3x transparent alpha raster XObject preserving inherited styles & opacity.
   const isComplex = Boolean(
-    svgEl.querySelector('linearGradient, radialGradient, filter, mask, pattern, image, text'),
+    svgEl.querySelector('linearGradient, radialGradient, filter, mask, pattern, image, text') ||
+      options?.transform,
   );
   if (isComplex) {
-    const imgOp = await rasterizeSvgToImageOp(svgEl, rect, effectiveBg, nextZ());
+    const imgOp = await rasterizeSvgToImageOp(
+      svgEl,
+      box,
+      csSvg,
+      effectiveBg,
+      accumulatedOpacity,
+      nextZ(),
+      options?.clipRect,
+      options?.transform,
+      options?.onWarning,
+    );
     return imgOp ? [imgOp] : [];
   }
 
-  const csSvg = win.getComputedStyle(svgEl);
   const currentColor = parseCssColor(csSvg.color) ?? { r: 0, g: 0, b: 0, a: 1 };
 
   // Compute viewBox -> page-pixel mapping
   const vbAttr = svgEl.getAttribute('viewBox');
   let vbX = 0;
   let vbY = 0;
-  let vbW = rect.width;
-  let vbH = rect.height;
+  let vbW = box.w;
+  let vbH = box.h;
   if (vbAttr) {
     const p = vbAttr.trim().split(/[\s,]+/).map(Number);
     if (p.length === 4 && p.every(Number.isFinite) && p[2] > 0 && p[3] > 0) {
@@ -438,14 +494,14 @@ export async function extractSvgOps(
     }
   }
 
-  const scaleX = rect.width / vbW;
-  const scaleY = rect.height / vbH;
+  const scaleX = box.w / vbW;
+  const scaleY = box.h / vbH;
   const preserve = svgEl.getAttribute('preserveAspectRatio') ?? 'xMidYMid meet';
   const uniform = !preserve.includes('none');
   const sx = uniform ? Math.min(scaleX, scaleY) : scaleX;
   const sy = uniform ? Math.min(scaleX, scaleY) : scaleY;
-  const ox = rect.left + (rect.width - vbW * sx) / 2 - vbX * sx;
-  const oy = rect.top + (rect.height - vbH * sy) / 2 - vbY * sy;
+  const ox = box.x + (box.w - vbW * sx) / 2 - vbX * sx;
+  const oy = box.y + (box.h - vbH * sy) / 2 - vbY * sy;
 
   const baseSvgMatrix = typeof DOMMatrix === 'function' ? new DOMMatrix([sx, 0, 0, sy, ox, oy]) : null;
   const rootScreenCtm = (() => {
@@ -458,6 +514,7 @@ export async function extractSvgOps(
 
   const ops: VectorSvgPathOp[] = [];
   const shapes = Array.from(svgEl.querySelectorAll('path, rect, circle, ellipse, line, polygon, polyline'));
+  const overflowVisible = csSvg.overflow === 'visible' && !svgEl.getAttribute('viewBox');
 
   for (const node of shapes) {
     const cs = win.getComputedStyle(node);
@@ -471,7 +528,6 @@ export async function extractSvgOps(
       const nodeCtm = (node as SVGGraphicsElement).getScreenCTM?.();
       if (nodeCtm && rootScreenCtm && baseSvgMatrix) {
         const rel = rootScreenCtm.inverse().multiply(nodeCtm);
-        // rel maps child local coords -> SVG viewBox user space; then apply viewBox->page-px mapping
         mapPt = (px: number, py: number) => {
           const p = new DOMPoint(px, py).matrixTransform(rel);
           return { x: ox + p.x * sx, y: oy + p.y * sy };
@@ -528,20 +584,26 @@ export async function extractSvgOps(
     const fillAttr = cs.fill && cs.fill !== 'none' ? cs.fill : node.getAttribute('fill');
     const strokeAttr = cs.stroke && cs.stroke !== 'none' ? cs.stroke : node.getAttribute('stroke');
 
+    const groupOpacity = getAccumulatedSvgAncestorOpacity(node, svgEl, win);
     const localOpacity = Math.min(1, Math.max(0, Number.isNaN(parseFloat(cs.opacity)) ? 1 : parseFloat(cs.opacity)));
     const fillOpacity = Math.min(1, Math.max(0, Number.isNaN(parseFloat(cs.fillOpacity)) ? 1 : parseFloat(cs.fillOpacity)));
     const strokeOpacity = Math.min(1, Math.max(0, Number.isNaN(parseFloat(cs.strokeOpacity)) ? 1 : parseFloat(cs.strokeOpacity)));
+    const shapeAlpha = accumulatedOpacity * groupOpacity * localOpacity;
 
     const rawFill = parseSvgPaintColor(fillAttr, nodeColor);
     const rawStroke = parseSvgPaintColor(strokeAttr, nodeColor);
-    const fill = rawFill ? compositeColor(rawFill, effectiveBg, accumulatedOpacity * localOpacity * fillOpacity) : undefined;
-    const stroke = rawStroke ? compositeColor(rawStroke, effectiveBg, accumulatedOpacity * localOpacity * strokeOpacity) : undefined;
+    const fill = rawFill ? compositeColor(rawFill, effectiveBg, Math.min(1, shapeAlpha * fillOpacity)) : undefined;
+    const stroke = rawStroke ? compositeColor(rawStroke, effectiveBg, Math.min(1, shapeAlpha * strokeOpacity)) : undefined;
     if (!fill && !stroke) continue;
 
     const sw = (parseFloat(cs.strokeWidth) || parseFloat(node.getAttribute('stroke-width') ?? '1') || 1) * strokeScale;
     const capRaw = (cs.strokeLinecap || node.getAttribute('stroke-linecap') || 'butt') as 'butt' | 'round' | 'square';
     const joinRaw = (cs.strokeLinejoin || node.getAttribute('stroke-linejoin') || 'miter') as 'miter' | 'round' | 'bevel';
     const fillRule = cs.fillRule || node.getAttribute('fill-rule') || 'nonzero';
+    const strokeDashArrayPx = parseDashArray(
+      cs.strokeDasharray !== 'none' ? cs.strokeDasharray : node.getAttribute('stroke-dasharray'),
+      strokeScale,
+    );
 
     ops.push({
       kind: 'svg-path',
@@ -552,7 +614,9 @@ export async function extractSvgOps(
       strokeWidthPx: sw,
       strokeLinecap: capRaw,
       strokeLinejoin: joinRaw,
+      strokeDashArrayPx,
       evenOdd: fillRule === 'evenodd',
+      clipRect: overflowVisible ? options?.clipRect : svgClip,
     });
   }
 
@@ -564,24 +628,78 @@ export async function extractSvgOps(
 // ---------------------------------------------------------------------------
 async function rasterizeSvgToImageOp(
   svgEl: SVGSVGElement,
-  rect: DOMRect,
-  bgColor: RgbColor,
+  box: { x: number; y: number; w: number; h: number },
+  csSvg: CSSStyleDeclaration,
+  _bgColor: RgbColor,
+  accumulatedOpacity: number,
   z: number,
+  clipRect?: ClipRectPx,
+  transform?: { matrix: [number, number, number, number, number, number]; originX: number; originY: number },
+  onWarning?: (message: string) => void,
 ): Promise<VectorImageOp | null> {
   try {
     const clone = svgEl.cloneNode(true) as SVGSVGElement;
     if (!clone.getAttribute('xmlns')) clone.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
+    // Force explicit pixel dimensions & remove CSS transform on the standalone clone so nothing clips or shifts
+    clone.setAttribute('width', String(Math.max(1, Math.round(box.w))));
+    clone.setAttribute('height', String(Math.max(1, Math.round(box.h))));
+    clone.style.transform = 'none';
+    clone.style.opacity = '1';
+    clone.style.margin = '0';
+    // Inline computed font family/color so <text> inside standalone SVG matches page rendering
+    if (!clone.style.fontFamily) {
+      clone.style.fontFamily =
+        `${csSvg.fontFamily || 'sans-serif'}, "Noto Sans", "Noto Sans Tamil", "Noto Sans Devanagari", "DejaVu Sans", sans-serif`;
+    }
+    if (!clone.style.color && csSvg.color) clone.style.color = csSvg.color;
+
     const serialized = new XMLSerializer().serializeToString(clone);
     const blob = new Blob([serialized], { type: 'image/svg+xml;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     try {
       const img = await loadImage(url);
-      if (!img) return null;
-      return drawImageToOp(img, rect.left, rect.top, rect.width, rect.height, bgColor, z, 'contain');
+      if (!img) {
+        onWarning?.(`Failed to rasterize inline <svg> (${Math.round(box.w)}×${Math.round(box.h)}px).`);
+        return null;
+      }
+      const scale = 3;
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(2, Math.min(4096, Math.round(box.w * scale)));
+      canvas.height = Math.max(2, Math.min(4096, Math.round(box.h * scale)));
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        onWarning?.('Canvas 2D context unavailable for inline <svg> rasterization.');
+        return null;
+      }
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+
+      const compressed = await canvasToFlateRgba(canvas);
+      if (!compressed) {
+        onWarning?.('Could not compress rasterized inline <svg> stream.');
+        return null;
+      }
+
+      return {
+        kind: 'image',
+        z,
+        x: box.x,
+        y: box.y,
+        w: box.w,
+        h: box.h,
+        rgbFlateBytes: compressed.rgbFlateBytes,
+        alphaFlateBytes: compressed.alphaFlateBytes,
+        pixelWidth: compressed.pixelWidth,
+        pixelHeight: compressed.pixelHeight,
+        opacity: accumulatedOpacity < 0.995 ? accumulatedOpacity : undefined,
+        clipRect,
+        transform,
+      };
     } finally {
       URL.revokeObjectURL(url);
     }
-  } catch {
+  } catch (err) {
+    onWarning?.(`Inline <svg> rasterization error: ${err instanceof Error ? err.message : 'unknown error'}`);
     return null;
   }
 }
@@ -678,25 +796,48 @@ export async function extractImgOp(
   effectiveBg: RgbColor,
   z: number,
   radii: CornerRadiiPx,
+  options?: {
+    opacity?: number;
+    clipRect?: ClipRectPx;
+    onWarning?: (message: string) => void;
+    transform?: { matrix: [number, number, number, number, number, number]; originX: number; originY: number };
+  },
 ): Promise<VectorImageOp | null> {
   const rect = imgEl.getBoundingClientRect();
   if (rect.width < 1 || rect.height < 1) return null;
   const src = imgEl.currentSrc || imgEl.getAttribute('src') || '';
-  if (!src) return null;
+  if (!src) {
+    options?.onWarning?.('<img> element has an empty src attribute.');
+    return null;
+  }
 
-  // Attempt direct draw first (works for data URIs, blob URLs, same-origin loaded images)
   const fit: 'contain' | 'cover' | 'fill' =
     cs.objectFit === 'cover' ? 'cover' : cs.objectFit === 'fill' ? 'fill' : 'contain';
 
+  const decorate = (op: VectorImageOp | null): VectorImageOp | null => {
+    if (!op) return null;
+    if (options?.opacity !== undefined && options.opacity < 0.995) op.opacity = options.opacity;
+    if (options?.clipRect) op.clipRect = options.clipRect;
+    if (options?.transform) op.transform = options.transform;
+    return op;
+  };
+
   if (imgEl.complete && imgEl.naturalWidth > 0) {
     const direct = drawImageToOp(imgEl, rect.left, rect.top, rect.width, rect.height, effectiveBg, z, fit, radii);
-    if (direct) return direct;
+    if (direct) return decorate(direct);
   }
 
-  // Fallback: reload with crossOrigin='anonymous' for CDN/HTTPS logos
   const reloaded = await loadImage(src);
-  if (!reloaded) return null;
-  return drawImageToOp(reloaded, rect.left, rect.top, rect.width, rect.height, effectiveBg, z, fit, radii);
+  if (!reloaded) {
+    options?.onWarning?.(`Failed to embed image (CORS or load error): ${src.slice(0, 72)}`);
+    return null;
+  }
+  const op = drawImageToOp(reloaded, rect.left, rect.top, rect.width, rect.height, effectiveBg, z, fit, radii);
+  if (!op) {
+    options?.onWarning?.(`Image could not be drawn to canvas (likely CORS-tainted): ${src.slice(0, 72)}`);
+    return null;
+  }
+  return decorate(op);
 }
 
 export async function extractCssBgImageOp(
@@ -706,11 +847,26 @@ export async function extractCssBgImageOp(
   effectiveBg: RgbColor,
   z: number,
   radii: CornerRadiiPx,
+  options?: {
+    opacity?: number;
+    clipRect?: ClipRectPx;
+    onWarning?: (message: string) => void;
+  },
 ): Promise<VectorImageOp | null> {
   const match = bgImageValue.match(/url\(\s*["']?([^"')]+)["']?\s*\)/i);
   if (!match || !match[1]) return null;
   const img = await loadImage(match[1]);
-  if (!img) return null;
+  if (!img) {
+    options?.onWarning?.(`Failed to load CSS background-image: ${match[1].slice(0, 72)}`);
+    return null;
+  }
   const fit: 'contain' | 'cover' | 'fill' = cs.backgroundSize === 'cover' ? 'cover' : 'contain';
-  return drawImageToOp(img, rect.left, rect.top, rect.width, rect.height, effectiveBg, z, fit, radii);
+  const op = drawImageToOp(img, rect.left, rect.top, rect.width, rect.height, effectiveBg, z, fit, radii);
+  if (!op) {
+    options?.onWarning?.(`CSS background-image could not be rasterized (likely CORS-tainted): ${match[1].slice(0, 72)}`);
+    return null;
+  }
+  if (options?.opacity !== undefined && options.opacity < 0.995) op.opacity = options.opacity;
+  if (options?.clipRect) op.clipRect = options.clipRect;
+  return op;
 }

@@ -421,31 +421,113 @@ export function PlaygroundView({
                     <span>{exportNote}</span>
                   </div>
                 ) : (
-                  lastExport && (
-                    <div className="flex flex-wrap items-center justify-between gap-2 text-[#cbd5e1]">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <Check className="h-3.5 w-3.5 text-emerald-400" />
-                        <span>Exported {lastExport.filename}</span>
-                        <span aria-hidden="true" className="text-[#6b7280]">·</span>
-                        <span className="font-mono tabular-nums text-[#9ca3af]">
-                          {lastExport.pageCount} {lastExport.pageCount === 1 ? 'page' : 'pages'}
-                        </span>
-                        <span aria-hidden="true" className="text-[#6b7280]">·</span>
-                        <span className="font-mono tabular-nums text-[#9ca3af]">
-                          {formatBytes(lastExport.byteSize)}
-                        </span>
-                        <span aria-hidden="true" className="text-[#6b7280]">·</span>
-                        <span className="font-mono tabular-nums text-[#9ca3af]">
-                          {lastExport.geometry.widthPt} × {lastExport.geometry.heightPt} pt
-                        </span>
-                        <span aria-hidden="true" className="text-[#6b7280]">·</span>
-                        <span className="text-[#9ca3af]">Vector · Selectable text</span>
+                  lastExport && (() => {
+                    const d = lastExport.diagnostics;
+                    const issues = d.issues ?? [];
+                    const errorIssues = issues.filter((i) => i.severity === 'error');
+                    const warnIssues = issues.filter((i) => i.severity === 'warning');
+                    const unsupportedIssues = issues.filter((i) => i.severity === 'unsupported');
+                    const undetectableIssues = issues.filter((i) => i.severity === 'undetectable');
+                    const hasErrors = errorIssues.length > 0;
+                    const hasWarnings = warnIssues.length > 0 || unsupportedIssues.length > 0;
+
+                    return (
+                      <div className="space-y-2.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-[#cbd5e1]">
+                          <div className="flex flex-wrap items-center gap-2">
+                            {hasErrors ? (
+                              <AlertCircle className="h-3.5 w-3.5 text-rose-400" />
+                            ) : hasWarnings ? (
+                              <AlertCircle className="h-3.5 w-3.5 text-amber-400" />
+                            ) : (
+                              <Check className="h-3.5 w-3.5 text-emerald-400" />
+                            )}
+                            <span>
+                              {hasErrors
+                                ? `Exported ${lastExport.filename} with ${errorIssues.length} error${errorIssues.length === 1 ? '' : 's'}`
+                                : hasWarnings
+                                  ? `Exported ${lastExport.filename} with warnings`
+                                  : `Exported ${lastExport.filename}`}
+                            </span>
+                            <span aria-hidden="true" className="text-[#6b7280]">·</span>
+                            <span className="font-mono tabular-nums text-[#9ca3af]">
+                              {lastExport.pageCount} {lastExport.pageCount === 1 ? 'page' : 'pages'}
+                            </span>
+                            <span aria-hidden="true" className="text-[#6b7280]">·</span>
+                            <span className="font-mono tabular-nums text-[#9ca3af]">
+                              {formatBytes(lastExport.byteSize)}
+                            </span>
+                            <span aria-hidden="true" className="text-[#6b7280]">·</span>
+                            <span className="font-mono tabular-nums text-[#9ca3af]">
+                              {lastExport.geometry.widthMm} × {lastExport.geometry.heightMm} mm
+                            </span>
+                            <span aria-hidden="true" className="text-[#6b7280]">·</span>
+                            <span className="font-mono tabular-nums text-[#9ca3af]">
+                              {d.fontStatus && d.fontStatus.fallbackRasterizedRuns > 0
+                                ? `Vector + ${d.fontStatus.fallbackRasterizedRuns} Unicode fallback`
+                                : 'Vector · Selectable text'}
+                            </span>
+                          </div>
+                          <span className="font-mono tabular-nums text-[11px] text-[#7c8392]">
+                            {lastExport.durationMs} ms
+                          </span>
+                        </div>
+
+                        {(issues.length > 0 || d.fontStatus) && (
+                          <details className="rounded-lg border border-white/[0.07] bg-[#141518] px-3 py-2 text-[11px]">
+                            <summary className="cursor-pointer select-none font-medium text-[#d1d5db] hover:text-white">
+                              Diagnostics · {errorIssues.length} error{errorIssues.length === 1 ? '' : 's'} ·{' '}
+                              {warnIssues.length} warning{warnIssues.length === 1 ? '' : 's'} ·{' '}
+                              {unsupportedIssues.length} unsupported · {undetectableIssues.length} unverifiable
+                            </summary>
+                            <div className="mt-2.5 space-y-2 border-t border-white/[0.06] pt-2 text-[#9ca3af]">
+                              <div className="font-mono text-[10.5px] tabular-nums text-[#8e95a2]">
+                                Margins: {d.marginsMm?.top ?? lastExport.geometry.marginMm.top} /{' '}
+                                {d.marginsMm?.right ?? lastExport.geometry.marginMm.right} /{' '}
+                                {d.marginsMm?.bottom ?? lastExport.geometry.marginMm.bottom} /{' '}
+                                {d.marginsMm?.left ?? lastExport.geometry.marginMm.left} mm · Printable:{' '}
+                                {d.printableWidthMm ?? lastExport.geometry.contentWidthMm} mm · Breaks:{' '}
+                                {d.explicitBreaks} explicit / {d.preventedSplits} prevented /{' '}
+                                {d.repeatedTableHeaders} thead repeated
+                              </div>
+                              {d.fontStatus && (
+                                <div className="text-[11px] text-[#9ca3af]">
+                                  Fonts: {d.fontStatus.embeddedBaseFonts.join(', ') || 'None'}
+                                  {d.fontStatus.webFontsLoaded.length > 0
+                                    ? ` · Web loaded: ${d.fontStatus.webFontsLoaded.join(', ')}`
+                                    : ''}
+                                  {d.fontStatus.failedWebFonts.length > 0
+                                    ? ` · Failed: ${d.fontStatus.failedWebFonts.join(', ')}`
+                                    : ''}
+                                </div>
+                              )}
+                              {issues.map((item, idx) => (
+                                <div key={`${item.category}-${idx}`} className="flex items-start gap-2">
+                                  <span
+                                    className={
+                                      item.severity === 'error'
+                                        ? 'shrink-0 font-mono text-[10px] uppercase text-rose-400'
+                                        : item.severity === 'warning'
+                                          ? 'shrink-0 font-mono text-[10px] uppercase text-amber-300'
+                                          : item.severity === 'unsupported'
+                                            ? 'shrink-0 font-mono text-[10px] uppercase text-[#a5b4fc]'
+                                            : 'shrink-0 font-mono text-[10px] uppercase text-[#7c8392]'
+                                    }
+                                  >
+                                    [{item.severity}]
+                                  </span>
+                                  <span className="text-[#cbd5e1]">
+                                    {item.pageNumber ? `P${item.pageNumber}: ` : ''}
+                                    {item.message}
+                                  </span>
+                                </div>
+                              ))}
+                            </div>
+                          </details>
+                        )}
                       </div>
-                      <span className="font-mono tabular-nums text-[11px] text-[#7c8392]">
-                        {lastExport.durationMs} ms
-                      </span>
-                    </div>
-                  )
+                    );
+                  })()
                 )}
               </div>
             )}

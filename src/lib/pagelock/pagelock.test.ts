@@ -388,3 +388,220 @@ test('mediaExtractor parses SVG path commands and vectorPdfCore embeds native SV
   assert.ok(raw.includes('/Im1 Do'), 'Content stream must draw logo XObject');
   assert.ok(raw.trimEnd().endsWith('%%EOF'));
 });
+
+test('unicodeSupport classifies Tamil, Hindi, math, arrows, emoji, and currency without silent blanking', async () => {
+  const { analyzeTextUnicode, canEncodeWinAnsi, deflateZlib } = await import('./unicodeSupport');
+  const { encodeWinAnsiPdfString } = await import('./vectorPdfCore');
+
+  assert.equal(canEncodeWinAnsi('Invoice #1042 — €250.00 £90 ¥500'), true);
+  assert.equal(canEncodeWinAnsi('Total: ₹1,200.00'), false);
+
+  const mixed = 'தமிழ் नमस्ते ∑ xᵢ ≤ ∞ → ← ✅ 🚀 ₹ € £ ¥';
+  const info = analyzeTextUnicode(mixed);
+  assert.equal(info.requiresFallback, true);
+  assert.equal(info.hasEmoji, true);
+  assert.ok(info.scripts.includes('tamil'), 'Must detect Tamil script');
+  assert.ok(info.scripts.includes('devanagari'), 'Must detect Hindi/Devanagari script');
+  assert.ok(info.scripts.includes('math'), 'Must detect mathematical operators');
+  assert.ok(info.scripts.includes('arrows'), 'Must detect arrow symbols');
+  assert.ok(info.scripts.includes('emoji'), 'Must detect emoji');
+  assert.ok(info.scripts.includes('currency'), 'Must detect non-WinAnsi currency (₹)');
+
+  // Last-resort WinAnsi encoder must never silently replace unknown chars with blank spaces
+  const encoded = encodeWinAnsiPdfString('A வணக்கம் B');
+  assert.ok(encoded.includes('?'), 'Unsupported code points must map to visible ? instead of blank space');
+  assert.ok(!/^A\s+B$/.test(encoded), 'Must not turn non-WinAnsi script silently into blank spaces');
+
+  // Zero-dependency zlib stream starts with valid 0x78 header
+  const z = await deflateZlib(new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]));
+  assert.equal(z[0], 0x78);
+  assert.ok(z.length > 6);
+});
+
+test('computeEnhancedPageSlices honors explicit breaks, repeating thead height reservation, orphan headings, and oversized blocks', async () => {
+  const { computeEnhancedPageSlices } = await import('./imagePdfWriter');
+
+  // Explicit break-before / page-break-before at y=600 creates a clean page break
+  const withExplicit = computeEnhancedPageSlices({
+    totalHeightPx: 1400,
+    pageHeightPx: 1000,
+    explicitBreaks: [600],
+  });
+  assert.equal(withExplicit.slices.length, 2);
+  assert.equal(withExplicit.slices[0].endY, 600);
+  assert.equal(withExplicit.slices[1].startY, 600);
+  assert.equal(withExplicit.explicitBreaksApplied, 1);
+
+  // Repeating <thead> reserves vertical space on continuation page so rows are NEVER clipped past page bottom
+  const withThead = computeEnhancedPageSlices({
+    totalHeightPx: 2600,
+    pageHeightPx: 1000,
+    repeatingHeaders: [{ tableTop: 200, tableBottom: 2500, headerHeight: 48 }],
+    topHeaderPadPx: 20,
+    bottomSafePadPx: 12,
+  });
+  assert.ok(withThead.slices.length >= 3);
+  assert.equal(withThead.slices[1].repeatingHeaderIndex, 0);
+  assert.equal(withThead.slices[1].reservedTopPx, 72);
+  assert.ok(
+    withThead.slices[1].height <= 1000 - 72,
+    `Continuation slice (${withThead.slices[1].height}px) must fit cleanly below repeated thead`,
+  );
+
+  // Oversized break-inside: avoid block (>92% page height) splits intelligently instead of dropping content
+  const oversized = computeEnhancedPageSlices({
+    totalHeightPx: 2200,
+    pageHeightPx: 1000,
+    avoidBoxes: [{ top: 100, bottom: 1600 }],
+  });
+  assert.ok(oversized.slices.length >= 2);
+  assert.ok(oversized.splitOversizedBlocks >= 1);
+  assert.equal(oversized.slices[oversized.slices.length - 1].endY, 2200);
+
+  // Orphan heading protection moves heading to next page with its following content
+  const orphan = computeEnhancedPageSlices({
+    totalHeightPx: 1600,
+    pageHeightPx: 1000,
+    headingBoxes: [{ top: 960, bottom: 990, nextTop: 1010 }],
+  });
+  assert.equal(orphan.orphanHeadingFixes, 1);
+  assert.equal(orphan.slices[0].endY, 960);
+});
+
+test('customHtml parses multi-value @page margin shorthand and prevents double margins', async () => {
+  const { analyzeCustomHtml, buildCustomHtmlDocument, detectEmbeddedPageRule, parsePageMarginShorthand } =
+    await import('./customHtml');
+
+  assert.deepEqual(parsePageMarginShorthand('12mm'), { top: 12, right: 12, bottom: 12, left: 12 });
+  assert.deepEqual(parsePageMarginShorthand('10mm 20mm'), { top: 10, right: 20, bottom: 10, left: 20 });
+  assert.deepEqual(parsePageMarginShorthand('0 0 0 0'), { top: 0, right: 0, bottom: 0, left: 0 });
+
+  const rule = detectEmbeddedPageRule('@page { size: 150mm 200mm; margin: 10mm 12mm 14mm 16mm; }');
+  assert.ok(rule);
+  assert.equal(rule.hasExplicitMargin, true);
+  assert.equal(rule.hasZeroMargin, false);
+  assert.deepEqual(rule.marginMm, { top: 10, right: 12, bottom: 14, left: 16 });
+
+  const doc = buildCustomHtmlDocument(
+    '<!doctype html><html><head><style>@page { size: A4; margin: 10mm 15mm; }</style></head><body><p>Test</p></body></html>',
+    DEFAULT_CONFIG,
+    false,
+    false,
+  );
+  assert.ok(doc.includes('padding: 10mm 15mm 10mm 15mm;'), 'Must apply @page margin once instead of config margin');
+
+  const cssWarn = analyzeCustomHtml('<div style="backdrop-filter: blur(8px);">Glass</div>', DEFAULT_CONFIG);
+  assert.ok(cssWarn.some((w) => w.level === 'warn' && w.message.includes('backdrop-filter')));
+});
+
+test('vectorPdfCore emits ExtGState opacity, rotated watermark Tm matrix, fixed per-page overlays, SMask images, SVG clipRect, and overflow diagnostics', async () => {
+  const { buildVectorPdfBinary, parseCssColor } = await import('./vectorPdfCore');
+
+  const geom = resolvePageGeometry(DEFAULT_CONFIG);
+  const dark = parseCssColor('#0f172a')!;
+  const rad = (-35 * Math.PI) / 180;
+  const fakeFlate = new Uint8Array([0x78, 0x9c, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01]);
+
+  const pdf = buildVectorPdfBinary(
+    {
+      widthPx: 794,
+      heightPx: 2000,
+      avoidBoxes: [],
+      explicitBreaks: [1000],
+      repeatingHeaders: [],
+      fixedOps: [
+        {
+          kind: 'text',
+          z: 6500,
+          text: 'CONFIDENTIAL',
+          x: 240,
+          y: 560,
+          boxWidth: 320,
+          fontSizePx: 54,
+          fontKey: 'F2',
+          color: dark,
+          letterSpacingPx: 4,
+          textAlign: 'center',
+          opacity: 0.08,
+          transform: {
+            matrix: [Math.cos(rad), Math.sin(rad), -Math.sin(rad), Math.cos(rad), 0, 0],
+            originX: 400,
+            originY: 560,
+          },
+        },
+      ],
+      ops: [
+        {
+          kind: 'svg-path',
+          z: 10,
+          commands: [
+            { cmd: 'm', x: 50, y: 50 },
+            { cmd: 'l', x: 180, y: 50 },
+          ],
+          stroke: dark,
+          strokeWidthPx: 2,
+          strokeDashArrayPx: [6, 3],
+          clipRect: { x: 40, y: 40, w: 150, h: 60 },
+        },
+        {
+          kind: 'image',
+          z: 20,
+          x: 50,
+          y: 120,
+          w: 180,
+          h: 28,
+          rgbFlateBytes: fakeFlate,
+          alphaFlateBytes: fakeFlate,
+          pixelWidth: 180,
+          pixelHeight: 28,
+        },
+        {
+          kind: 'text',
+          z: 30,
+          text: 'OVERFLOWING RIGHT-EDGE TEXT SAMPLE',
+          x: 740,
+          y: 220,
+          boxWidth: 260,
+          fontSizePx: 14,
+          fontKey: 'F1',
+          color: dark,
+          letterSpacingPx: 0,
+          textAlign: 'left',
+        },
+        {
+          kind: 'text',
+          z: 40,
+          text: 'PAGE TWO BODY',
+          x: 60,
+          y: 1200,
+          boxWidth: 200,
+          fontSizePx: 14,
+          fontKey: 'F2',
+          color: dark,
+          letterSpacingPx: 0,
+          textAlign: 'left',
+        },
+      ],
+    },
+    geom,
+    DEFAULT_CONFIG,
+    8,
+  );
+
+  const raw = new TextDecoder('latin1').decode(pdf.bytes);
+  assert.equal(pdf.pageCount, 2, 'Explicit break at y=1000 should create 2 pages');
+  assert.ok(raw.includes('/ExtGState << /GS1'), 'Must register PDF 1.4 ExtGState dictionary');
+  assert.ok(raw.includes('/ca 0.08 /CA 0.08'), 'Must emit exact watermark alpha opacity');
+  assert.ok((raw.match(/\(CONFIDENTIAL\) Tj/g) ?? []).length === 2, 'Fixed watermark must stamp onto every page');
+  assert.ok(raw.includes('/Filter /FlateDecode'), 'Must support lossless FlateDecode streams');
+  assert.ok(raw.includes('/SMask '), 'Must emit alpha /SMask channel for transparent text/SVG');
+  assert.ok(raw.includes('0 d '), 'Must emit stroke-dasharray operator for SVG paths');
+  assert.ok(raw.includes('re W n'), 'Must emit clipRect operator');
+  assert.ok(
+    (pdf.diagnostics.issues ?? []).some((i) => i.severity === 'error' && i.category === 'clipping'),
+    'Must report confirmed horizontal clipping error for overflowing text',
+  );
+  assert.equal(pdf.diagnostics.explicitBreaks, 1);
+  assert.deepEqual(pdf.diagnostics.pageDimensionsMm, { width: 210, height: 297 });
+});
+

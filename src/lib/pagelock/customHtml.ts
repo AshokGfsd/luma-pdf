@@ -246,7 +246,42 @@ export const CUSTOM_HTML_STARTERS: HtmlStarterSnippet[] = [
 export interface DetectedPageRule {
   raw: string;
   hasZeroMargin: boolean;
+  hasExplicitMargin: boolean;
+  marginMm: { top: number; right: number; bottom: number; left: number } | null;
   sizeHint: string | null;
+}
+
+function parseCssLengthToMm(token: string): number | null {
+  const t = token.trim().toLowerCase();
+  if (t === '0') return 0;
+  const m = t.match(/^(-?[\d.]+)(mm|cm|in|pt|px)$/);
+  if (!m) return null;
+  const v = Number(m[1]);
+  if (!Number.isFinite(v)) return null;
+  switch (m[2]) {
+    case 'mm':
+      return v;
+    case 'cm':
+      return v * 10;
+    case 'in':
+      return v * 25.4;
+    case 'pt':
+      return (v * 25.4) / 72;
+    case 'px':
+      return (v * 25.4) / 96;
+    default:
+      return null;
+  }
+}
+
+export function parsePageMarginShorthand(rawMargin: string): { top: number; right: number; bottom: number; left: number } | null {
+  const parts = rawMargin.trim().split(/\s+/).map(parseCssLengthToMm);
+  if (!parts.length || parts.some((p) => p === null)) return null;
+  const nums = parts as number[];
+  if (nums.length === 1) return { top: nums[0], right: nums[0], bottom: nums[0], left: nums[0] };
+  if (nums.length === 2) return { top: nums[0], right: nums[1], bottom: nums[0], left: nums[1] };
+  if (nums.length === 3) return { top: nums[0], right: nums[1], bottom: nums[2], left: nums[1] };
+  return { top: nums[0], right: nums[1], bottom: nums[2], left: nums[3] };
 }
 
 export function isFullHtmlDocument(rawHtml: string): boolean {
@@ -258,11 +293,21 @@ export function detectEmbeddedPageRule(rawHtml: string): DetectedPageRule | null
   const match = rawHtml.match(/@page\s*\{([^}]*)\}/i);
   if (!match) return null;
   const body = match[1].trim();
-  const hasZeroMargin = /margin\s*:\s*0(?:px|mm|cm|in|pt)?\s*(?:;|$)/i.test(body);
+  const marginMatch = body.match(/margin\s*:\s*([^;]+)/i);
+  const parsedMargin = marginMatch ? parsePageMarginShorthand(marginMatch[1]) : null;
+  const hasExplicitMargin = parsedMargin !== null;
+  const hasZeroMargin =
+    hasExplicitMargin &&
+    parsedMargin.top === 0 &&
+    parsedMargin.right === 0 &&
+    parsedMargin.bottom === 0 &&
+    parsedMargin.left === 0;
   const sizeMatch = body.match(/size\s*:\s*([^;]+)/i);
   return {
     raw: `@page { ${body} }`,
     hasZeroMargin,
+    hasExplicitMargin,
+    marginMm: parsedMargin,
     sizeHint: sizeMatch ? sizeMatch[1].trim() : null,
   };
 }
@@ -297,7 +342,16 @@ export interface HtmlDiagnostic {
   message: string;
 }
 
-/** Checks pasted custom HTML for common PDF export layout traps. */
+const UNSUPPORTED_CSS_PATTERNS: Array<{ re: RegExp; label: string }> = [
+  { re: /backdrop-filter\s*:/i, label: 'backdrop-filter (not supported in PDF 1.4 vector backend)' },
+  { re: /mix-blend-mode\s*:/i, label: 'mix-blend-mode (composited flat in vector export)' },
+  { re: /position\s*:\s*sticky/i, label: 'position: sticky (treated as static flow)' },
+  { re: /clip-path\s*:/i, label: 'clip-path (not clipped by vector backend)' },
+  { re: /mask-image\s*:/i, label: 'mask-image (ignored in vector export)' },
+  { re: /filter\s*:\s*blur/i, label: 'filter: blur (ignored on non-SVG DOM elements)' },
+];
+
+/** Checks pasted custom HTML for common PDF export layout traps and unsupported CSS. */
 export function analyzeCustomHtml(
   html: string,
   config: PdfConfig,
@@ -333,7 +387,12 @@ export function analyzeCustomHtml(
   let printablePx = 680;
   try {
     const geom = resolvePageGeometry(config);
-    printablePx = pageRule?.hasZeroMargin ? geom.widthPx : geom.contentWidthPx;
+    if (pageRule?.marginMm) {
+      const mPx = (pageRule.marginMm.left + pageRule.marginMm.right) * (96 / 25.4);
+      printablePx = Math.max(120, Math.round(geom.widthPx - mPx));
+    } else {
+      printablePx = geom.contentWidthPx;
+    }
   } catch {
     results.push({ level: 'warn', message: 'Fix invalid page size or margins before exporting.' });
   }
@@ -343,7 +402,7 @@ export function analyzeCustomHtml(
   if (oversized) {
     results.push({
       level: 'warn',
-      message: `Fixed width (${oversized[1]}px) exceeds page width (${printablePx}px). Use max-width: 100% to avoid clipping.`,
+      message: `Fixed width (${oversized[1]}px) exceeds printable width (${printablePx}px). Use max-width: 100% to avoid clipping.`,
     });
   }
 
@@ -356,12 +415,19 @@ export function analyzeCustomHtml(
     });
   }
 
+  for (const pat of UNSUPPORTED_CSS_PATTERNS) {
+    if (pat.re.test(trimmed)) {
+      results.push({ level: 'warn', message: `CSS feature warning: ${pat.label}.` });
+    }
+  }
+
   return results;
 }
 
 /**
  * Builds an exact HTML document preserving the user's CSS, layout, colors, and @page rules verbatim.
  * NEVER injects Studio header/footer text unless includeStudioChrome is explicitly true.
+ * NEVER introduces double margins when user HTML already declares @page { margin: ... }.
  */
 export function buildCustomHtmlDocument(
   rawHtml: string,
@@ -377,8 +443,8 @@ export function buildCustomHtmlDocument(
   const pageRule = detectEmbeddedPageRule(rawHtml);
   const { styles, links, bodyHtml } = extractHtmlParts(rawHtml);
 
-  const effectiveMarginCss = pageRule?.hasZeroMargin
-    ? '0'
+  const effectiveMarginCss = pageRule?.hasExplicitMargin && pageRule.marginMm
+    ? `${pageRule.marginMm.top}mm ${pageRule.marginMm.right}mm ${pageRule.marginMm.bottom}mm ${pageRule.marginMm.left}mm`
     : `${geometry.marginMm.top}mm ${geometry.marginMm.right}mm ${geometry.marginMm.bottom}mm ${geometry.marginMm.left}mm`;
 
   const safetyCss = `
@@ -392,7 +458,9 @@ ${buildPrintCss({ ...config, pagination: { ...config.pagination, exactCssPage: !
   .replace(/@page\s*\{[^}]*\}/i, '')}
 `;
 
-  // Full HTML document verbatim mode (no extra Acme Systems / Page 1 of 2 wordings!)
+  // Full HTML document verbatim mode (no extra headers/footers/placeholder text!)
+  // When user HTML defines @page margin, apply it ONCE as body padding for non-print iframe layout;
+  // when user HTML specifies margin: 0, padCss is '0'. Never add config margins on top of @page margins.
   if (!includeStudioChrome) {
     const padCss = forPrint || pageRule?.hasZeroMargin ? '0' : effectiveMarginCss;
     return `<!doctype html>
@@ -402,10 +470,16 @@ ${buildPrintCss({ ...config, pagination: { ...config.pagination, exactCssPage: !
   <title>${config.metadata.title || 'luma-pdf document'}</title>
   ${links}
   <style>
-    html, body {
+    html {
+      margin: 0;
+      padding: 0;
+      width: ${forPrint ? '100%' : `${geometry.widthMm}mm`};
+      background: #ffffff;
+    }
+    body {
       margin: 0;
       padding: ${padCss};
-      width: ${forPrint ? '100%' : `${geometry.widthMm}mm`};
+      width: 100%;
       background: #ffffff;
     }
     ${styles}
@@ -418,12 +492,18 @@ ${bodyHtml}
 </html>`;
   }
 
-  // Opt-in Studio chrome wrapper when user explicitly enables running header/footer
+  // Opt-in Studio chrome wrapper with strict overflow wrapping for long names, addresses, and emails
+  const chromeBoxStyle =
+    'display:flex;justify-content:space-between;align-items:flex-start;gap:12px;width:100%;max-width:100%;font-size:9.5px;color:#64748b;overflow-wrap:anywhere;word-break:break-word;';
+  const chromeSlotLeft = 'min-width:0;flex:1;text-align:left;';
+  const chromeSlotCenter = 'min-width:0;flex:1;text-align:center;';
+  const chromeSlotRight = 'min-width:0;flex:1;text-align:right;';
+
   const headerHtml = config.header.enabled
-    ? `<div style="display:flex;justify-content:space-between;font-size:9.5px;color:#64748b;padding:0 0 8px;border-bottom:${config.header.borderRule ? '1px solid #e2e8f0' : 'none'};margin-bottom:12px;"><span>${interpolateTokens(config.header.left, 1, 1)}</span><span>${interpolateTokens(config.header.center, 1, 1)}</span><span>${interpolateTokens(config.header.right, 1, 1)}</span></div>`
+    ? `<div style="${chromeBoxStyle}padding:0 0 8px;border-bottom:${config.header.borderRule ? '1px solid #e2e8f0' : 'none'};margin-bottom:12px;"><span style="${chromeSlotLeft}">${interpolateTokens(config.header.left, 1, 1)}</span><span style="${chromeSlotCenter}">${interpolateTokens(config.header.center, 1, 1)}</span><span style="${chromeSlotRight}">${interpolateTokens(config.header.right, 1, 1)}</span></div>`
     : '';
   const footerHtml = config.footer.enabled
-    ? `<div style="display:flex;justify-content:space-between;font-size:9.5px;color:#64748b;padding:8px 0 0;border-top:${config.footer.borderRule ? '1px solid #e2e8f0' : 'none'};margin-top:12px;"><span>${interpolateTokens(config.footer.left, 1, 1)}</span><span>${interpolateTokens(config.footer.center, 1, 1)}</span><span>${interpolateTokens(config.footer.right, 1, 1)}</span></div>`
+    ? `<div style="${chromeBoxStyle}padding:8px 0 0;border-top:${config.footer.borderRule ? '1px solid #e2e8f0' : 'none'};margin-top:12px;"><span style="${chromeSlotLeft}">${interpolateTokens(config.footer.left, 1, 1)}</span><span style="${chromeSlotCenter}">${interpolateTokens(config.footer.center, 1, 1)}</span><span style="${chromeSlotRight}">${interpolateTokens(config.footer.right, 1, 1)}</span></div>`
     : '';
 
   return `<!doctype html>
@@ -433,7 +513,8 @@ ${bodyHtml}
   <title>${config.metadata.title || 'luma-pdf document'}</title>
   ${links}
   <style>
-    html, body { margin: 0; padding: ${forPrint ? '0' : effectiveMarginCss}; background: #ffffff; width: ${forPrint ? '100%' : `${geometry.widthMm}mm`}; }
+    html { margin: 0; padding: 0; background: #ffffff; width: ${forPrint ? '100%' : `${geometry.widthMm}mm`}; }
+    body { margin: 0; padding: ${forPrint || pageRule?.hasZeroMargin ? '0' : effectiveMarginCss}; background: #ffffff; width: 100%; }
     ${styles}
     ${safetyCss}
   </style>
