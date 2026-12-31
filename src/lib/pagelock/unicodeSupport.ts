@@ -14,6 +14,7 @@
  */
 
 import type { MissingGlyphEntry } from './types';
+import type { SelectableTextRun } from './unicodePdfFont';
 
 const WINANSI_EXTRA_CODES = new Set<number>([
   0x20ac, // €
@@ -389,6 +390,8 @@ export interface RasterizedUnicodeTextResult {
   drawY: number;
   drawW: number;
   drawH: number;
+  /** Exact per-word positions in document CSS px for an invisible selectable/searchable PDF Unicode layer */
+  selectableRuns: SelectableTextRun[];
 }
 
 /**
@@ -423,6 +426,9 @@ export async function rasterizeUnicodeTextLine(params: {
   const mCtx = measureCanvas.getContext('2d');
   if (!mCtx) return null;
   mCtx.font = fontSpec;
+  if ('letterSpacing' in mCtx && Math.abs(params.letterSpacingPx) > 0.05) {
+    (mCtx as CanvasRenderingContext2D & { letterSpacing: string }).letterSpacing = `${params.letterSpacingPx}px`;
+  }
   const metrics = mCtx.measureText(params.text);
 
   const padX = Math.max(3, Math.ceil(params.fontSizePx * 0.2));
@@ -468,11 +474,31 @@ export async function rasterizeUnicodeTextLine(params: {
     drawX = centerX - (padX + measuredW / 2);
   }
 
+  // Compute pixel-accurate word boxes for invisible selectable/searchable PDF Unicode overlay
+  const textOriginX = drawX + padX;
+  const wordMatches = Array.from(params.text.matchAll(/\S+/g));
+  const selectableRuns: SelectableTextRun[] = wordMatches.map((m, idx) => {
+    const start = m.index ?? 0;
+    const word = m[0];
+    const end = start + word.length;
+    const startW = start === 0 ? 0 : mCtx.measureText(params.text.slice(0, start)).width;
+    const endW = mCtx.measureText(params.text.slice(0, end)).width;
+    return {
+      text: word,
+      x: textOriginX + startW,
+      w: Math.max(1, endW - startW),
+      baselineY: params.baselineY,
+      fontSizePx: params.fontSizePx,
+      trailingSpace: idx < wordMatches.length - 1,
+    };
+  });
+
   return {
     image: compressed,
     drawX,
     drawY: params.baselineY - drawBaselineLocalY,
     drawW,
     drawH,
+    selectableRuns,
   };
 }

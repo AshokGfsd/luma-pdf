@@ -1021,4 +1021,93 @@ test('continuation page expands text clip minimally for straddling lines without
   assert.ok(textClip, 'Page 2 must emit minimally expanded text clip so top ascenders are not shaved');
 });
 
+test('unicodePdfFont builds valid blank-glyph TrueType font and ToUnicode CMap, and vectorPdfCore emits selectable Tamil/Hindi/emoji text layer', async () => {
+  const {
+    UnicodeTextRegistry,
+    buildToUnicodeCmap,
+    buildMinimalBlankTrueTypeFont,
+    encodePdfUtf16BeHex,
+  } = await import('./unicodePdfFont');
+  const { buildVectorPdfBinary } = await import('./vectorPdfCore');
+
+  const reg = new UnicodeTextRegistry();
+  const sampleWords = ['Tamil:', 'தமிழ்', 'மொழி', 'வணக்கம்', 'हिंदी', 'नमस्ते', '₹10,000', '🚀'];
+  for (const w of sampleWords) reg.registerText(w);
+
+  const cmap = buildToUnicodeCmap(reg.entries);
+  assert.ok(cmap.includes('begincmap') && cmap.includes('endcmap'), 'CMap must be framed properly');
+  assert.ok(cmap.includes('<0BA4>'), 'CMap must map Tamil letter த (U+0BA4)');
+  assert.ok(cmap.includes('<0928>'), 'CMap must map Hindi letter न (U+0928)');
+  assert.ok(cmap.includes('<20B9>'), 'CMap must map rupee symbol ₹ (U+20B9)');
+  assert.ok(cmap.includes('<D83DDE80>'), 'CMap must map supplementary emoji 🚀 as UTF-16BE surrogate pair');
+
+  const ttf = buildMinimalBlankTrueTypeFont(reg.numGlyphs);
+  const view = new DataView(ttf.buffer, ttf.byteOffset, ttf.byteLength);
+  assert.equal(view.getUint32(0, false), 0x00010000, 'SFNT magic must be TrueType 1.0');
+  const numTables = view.getUint16(4, false);
+  const tags: string[] = [];
+  let headOff = 0;
+  for (let i = 0; i < numTables; i++) {
+    const dir = 12 + i * 16;
+    const tag = String.fromCharCode(ttf[dir], ttf[dir + 1], ttf[dir + 2], ttf[dir + 3]);
+    tags.push(tag);
+    if (tag === 'head') headOff = view.getUint32(dir + 8, false);
+  }
+  assert.deepEqual(tags, [...tags].sort(), 'TrueType table directory tags must be sorted ASCII');
+  assert.equal(view.getUint32(headOff + 12, false), 0x5f0f3cf5, 'head magicNumber must be 0x5F0F3CF5');
+  let sum = 0;
+  for (let i = 0; i < ttf.length; i += 4) sum = (sum + view.getUint32(i, false)) >>> 0;
+  assert.equal(sum, 0xb1b0afba, 'TrueType global checksum including head.checkSumAdjustment must equal 0xB1B0AFBA');
+
+  // Verify end-to-end PDF binary emission includes /Type0, /Identity-H, /ToUnicode, 3 Tr, and /ActualText
+  const geom = resolvePageGeometry(DEFAULT_CONFIG);
+  const pdf = buildVectorPdfBinary(
+    {
+      widthPx: 794,
+      heightPx: 1123,
+      avoidBoxes: [],
+      repeatingHeaders: [],
+      ops: [
+        {
+          kind: 'image',
+          z: 10,
+          x: 40,
+          y: 120,
+          w: 280,
+          h: 24,
+          rgbFlateBytes: new Uint8Array([0x78, 0x01, 0x01, 0x03, 0x00, 0xfc, 0xff, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01]),
+          pixelWidth: 1,
+          pixelHeight: 1,
+          selectableRuns: [
+            { text: 'Tamil:', x: 44, w: 36, baselineY: 136, fontSizePx: 12, trailingSpace: true },
+            { text: 'தமிழ்', x: 84, w: 42, baselineY: 136, fontSizePx: 12, trailingSpace: true },
+            { text: 'வணக்கம்', x: 130, w: 58, baselineY: 136, fontSizePx: 12, trailingSpace: false },
+          ],
+        },
+      ],
+    },
+    geom,
+    DEFAULT_CONFIG,
+    2,
+  );
+  const raw = new TextDecoder('latin1').decode(pdf.bytes);
+  assert.ok(raw.includes('/Subtype /Type0'), 'PDF must embed Type0 Unicode font');
+  assert.ok(raw.includes('/Encoding /Identity-H'), 'PDF must use Identity-H encoding');
+  assert.ok(raw.includes('/Subtype /CIDFontType2'), 'PDF must embed CIDFontType2 descendant');
+  assert.ok(raw.includes('/ToUnicode '), 'PDF must attach /ToUnicode CMap');
+  assert.ok(raw.includes('/FontFile2 '), 'PDF must embed valid GlyphlessFont TrueType /FontFile2');
+  assert.ok(raw.includes('/CIDToGIDMap ') && !raw.includes('/CIDToGIDMap /Identity'), 'PDF must map all CIDs to real GID 1 contour via /CIDToGIDMap stream');
+  assert.ok(/\/W \[1 \d+ 500\]/.test(raw), 'CIDFontType2 must declare explicit /W width array');
+  assert.ok(raw.includes('3 Tr'), 'Unicode overlay must use ISO-standard invisible text rendering mode 3 Tr');
+  assert.ok(!raw.includes('/ca 0 /CA 0'), 'Unicode overlay must not rely on zero-alpha ExtGState hack');
+  assert.ok(
+    raw.includes(`/ActualText ${encodePdfUtf16BeHex('தமிழ்')}`),
+    'PDF must emit exact UTF-16BE /ActualText for Tamil word selection',
+  );
+  assert.ok(
+    raw.includes(`/ActualText ${encodePdfUtf16BeHex('வணக்கம்')}`),
+    'PDF must emit exact UTF-16BE /ActualText for வணக்கம்',
+  );
+});
+
 

@@ -12,6 +12,14 @@
 
 import { PdfRenderError } from './errors';
 import { computeEnhancedPageSlices, type PageSlice } from './imagePdfWriter';
+import {
+  buildCidToGidMapStream,
+  buildMinimalBlankTrueTypeFont,
+  buildToUnicodeCmap,
+  encodePdfUtf16BeHex,
+  type SelectableTextRun,
+  UnicodeTextRegistry,
+} from './unicodePdfFont';
 import type {
   FontDiagnostics,
   MissingGlyphEntry,
@@ -144,6 +152,8 @@ export interface VectorImageOp extends VectorOpBase {
     originX: number;
     originY: number;
   };
+  /** Optional word-level Unicode boxes emitted as an invisible selectable/searchable PDF 1.4 Type0 layer (`3 Tr`). */
+  selectableRuns?: SelectableTextRun[];
 }
 
 export type VectorOp =
@@ -772,6 +782,7 @@ function renderOpsToStream(
   pageNumber: number,
   isFixedOverlay: boolean,
   onTextOverflow?: (item: PdfDiagnosticItem) => void,
+  unicodeRegistry?: UnicodeTextRegistry,
 ): string {
   const lines: string[] = [];
   const strictClipNeeded = !isFixedOverlay && offsetTopPt > 0;
@@ -986,6 +997,59 @@ function renderOpsToStream(
           );
         } else {
           lines.push(`q ${n2(wPt)} 0 0 ${n2(hPt)} ${n2(xPt)} ${n2(yPt)} cm /${name} Do Q`);
+        }
+
+        // Invisible selectable/searchable Unicode text layer (ISO 32000-1 `3 Tr` + GlyphlessFont
+        // with real 4-point contour bbox at GID 1 via /CIDToGIDMap + /ToUnicode + /ActualText).
+        // Matches Tesseract/Acrobat searchable PDF structure for Chrome PDFium, Edge, Acrobat,
+        // macOS Preview, and Firefox PDF.js selection highlights.
+        if (unicodeRegistry && op.selectableRuns && op.selectableRuns.length > 0) {
+          const runs = op.selectableRuns;
+          const baseFontSizePt = Math.max(1, runs[0].fontSizePx * scalePxToPt);
+          const textLines: string[] = [];
+          textLines.push(`BT /FU ${n2(baseFontSizePt)} Tf 3 Tr`);
+          for (let ri = 0; ri < runs.length; ri++) {
+            const run = runs[ri];
+            if (!run.text) continue;
+            const { hex, cidCount } = unicodeRegistry.encodeWordToCidHex(run.text);
+            if (cidCount === 0) continue;
+            const runFontPt = Math.max(1, run.fontSizePx * scalePxToPt);
+            const runXPt = run.x * scalePxToPt;
+            const runWPt = Math.max(0.5, run.w * scalePxToPt);
+            const runBaselinePt = mapYTop(run.baselineY);
+            // Every CID in our GlyphlessFont has explicit width 500/1000 = 0.5 em
+            const naturalWPt = Math.max(0.1, cidCount * 0.5 * runFontPt);
+            const tz = Math.max(10, Math.min(800, (runWPt / naturalWPt) * 100));
+            const actualTextHex = encodePdfUtf16BeHex(run.text);
+            const tfPart = Math.abs(runFontPt - baseFontSizePt) > 0.05 ? ` /FU ${n2(runFontPt)} Tf` : '';
+            textLines.push(
+              `/Span << /ActualText ${actualTextHex} >> BDC${tfPart} ${n2(tz)} Tz 1 0 0 1 ${n2(runXPt)} ${n2(runBaselinePt)} Tm ${hex} Tj EMC`,
+            );
+            // Place explicit U+0020 space CID between adjacent words so copy/paste preserves exact spacing
+            if (run.trailingSpace && ri < runs.length - 1) {
+              const nextRun = runs[ri + 1];
+              const gapPt = Math.max(0.5, (nextRun.x - (run.x + run.w)) * scalePxToPt);
+              const spaceTz = Math.max(10, Math.min(800, (gapPt / Math.max(0.1, 0.5 * runFontPt)) * 100));
+              textLines.push(
+                `${n2(spaceTz)} Tz 1 0 0 1 ${n2(runXPt + runWPt)} ${n2(runBaselinePt)} Tm ${unicodeRegistry.spaceCidHex} Tj`,
+              );
+            }
+          }
+          textLines.push('0 Tr 100 Tz ET');
+          const overlayStream = textLines.join(' ');
+          if (op.transform) {
+            const originXPt = op.transform.originX * scalePxToPt;
+            const originYPt = mapYTop(op.transform.originY);
+            const [A, B, C, D, E, F] = buildPdfTransformAroundOrigin(
+              op.transform.matrix,
+              originXPt,
+              originYPt,
+              scalePxToPt,
+            );
+            lines.push(`q ${n2(A)} ${n2(B)} ${n2(C)} ${n2(D)} ${n2(E)} ${n2(F)} cm ${overlayStream} Q`);
+          } else {
+            lines.push(overlayStream);
+          }
         }
         lastFill = '';
         lastStroke = '';
@@ -1226,9 +1290,46 @@ export function buildVectorPdfBinary(
   };
   for (const op of allOpsForRegistration) collectImageOp(op);
 
-  const fontDict = Array.from(fontObjIds.entries())
-    .map(([k, id]) => `/${k} ${id} 0 R`)
-    .join(' ');
+  // Register unique Unicode code points for invisible selectable/searchable overlays over shaped fallback lines
+  let unicodeRegistry: UnicodeTextRegistry | undefined;
+  let unicodeFontId: number | undefined;
+  for (const op of allOpsForRegistration) {
+    if (op.kind === 'image' && op.selectableRuns && op.selectableRuns.length > 0) {
+      if (!unicodeRegistry) unicodeRegistry = new UnicodeTextRegistry();
+      for (const run of op.selectableRuns) {
+        if (run.text) unicodeRegistry.registerText(run.text);
+      }
+    }
+  }
+  if (unicodeRegistry) {
+    const ttfBytes = buildMinimalBlankTrueTypeFont();
+    const ttfHdr = str(`<< /Length ${ttfBytes.length} /Length1 ${ttfBytes.length} >>\nstream\n`);
+    const fontFileId = addObj(concatBytes([ttfHdr, ttfBytes, str('\nendstream')]));
+    const fontDescId = addObj(
+      `<< /Type /FontDescriptor /FontName /LUMAUN+GlyphlessUnicode /Flags 4 /FontBBox [0 -200 500 800] /ItalicAngle 0 /Ascent 800 /Descent -200 /CapHeight 700 /StemV 80 /FontFile2 ${fontFileId} 0 R >>`,
+    );
+    const maxCid = Math.max(1, unicodeRegistry.maxCid);
+    const cidMapBytes = buildCidToGidMapStream(maxCid);
+    const cidMapId = addObj(
+      concatBytes([str(`<< /Length ${cidMapBytes.length} >>\nstream\n`), cidMapBytes, str('\nendstream')]),
+    );
+    const cidFontId = addObj(
+      `<< /Type /Font /Subtype /CIDFontType2 /BaseFont /LUMAUN+GlyphlessUnicode /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor ${fontDescId} 0 R /DW 500 /W [1 ${maxCid} 500] /CIDToGIDMap ${cidMapId} 0 R >>`,
+    );
+    const cmapStr = buildToUnicodeCmap(unicodeRegistry.entries);
+    const cmapBytes = str(cmapStr);
+    const cmapId = addObj(
+      concatBytes([str(`<< /Length ${cmapBytes.length} >>\nstream\n`), cmapBytes, str('\nendstream')]),
+    );
+    unicodeFontId = addObj(
+      `<< /Type /Font /Subtype /Type0 /BaseFont /LUMAUN+GlyphlessUnicode /Encoding /Identity-H /DescendantFonts [${cidFontId} 0 R] /ToUnicode ${cmapId} 0 R >>`,
+    );
+  }
+
+  const fontDict = [
+    ...Array.from(fontObjIds.entries()).map(([k, id]) => `/${k} ${id} 0 R`),
+    ...(unicodeFontId !== undefined ? [`/FU ${unicodeFontId} 0 R`] : []),
+  ].join(' ');
   const xObjectDict = xObjEntries.length > 0 ? ` /XObject << ${xObjEntries.join(' ')} >>` : '';
   const extGStateDict = gsEntries.length > 0 ? ` /ExtGState << ${gsEntries.join(' ')} >>` : '';
 
@@ -1246,7 +1347,20 @@ export function buildVectorPdfBinary(
     // 1. Low-z fixed background layers / behind-content watermarks
     if (fixedBgOps.length > 0) {
       streamParts.push(
-        renderOpsToStream(fixedBgOps, slice, scalePxToPt, pageWPt, pageHPt, 0, imageNameMap, gsNameMap, pageNumber, true),
+        renderOpsToStream(
+          fixedBgOps,
+          slice,
+          scalePxToPt,
+          pageWPt,
+          pageHPt,
+          0,
+          imageNameMap,
+          gsNameMap,
+          pageNumber,
+          true,
+          undefined,
+          unicodeRegistry,
+        ),
       );
     }
 
@@ -1265,6 +1379,7 @@ export function buildVectorPdfBinary(
         pageNumber,
         false,
         (issue) => runtimeIssues.push(issue),
+        unicodeRegistry,
       ),
     );
 
@@ -1291,6 +1406,8 @@ export function buildVectorPdfBinary(
             gsNameMap,
             pageNumber,
             false,
+            undefined,
+            unicodeRegistry,
           ),
         );
       }
@@ -1299,7 +1416,20 @@ export function buildVectorPdfBinary(
     // 4. High-z fixed overlays / foreground watermarks stamped cleanly on every page
     if (fixedFgOps.length > 0) {
       streamParts.push(
-        renderOpsToStream(fixedFgOps, slice, scalePxToPt, pageWPt, pageHPt, 0, imageNameMap, gsNameMap, pageNumber, true),
+        renderOpsToStream(
+          fixedFgOps,
+          slice,
+          scalePxToPt,
+          pageWPt,
+          pageHPt,
+          0,
+          imageNameMap,
+          gsNameMap,
+          pageNumber,
+          true,
+          undefined,
+          unicodeRegistry,
+        ),
       );
     }
 

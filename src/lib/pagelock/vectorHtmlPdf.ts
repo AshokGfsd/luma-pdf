@@ -909,9 +909,9 @@ async function extractVectorScene(
     issues.push({
       severity: 'warning',
       category: 'font',
-      message: `${fallbackRasterizedRuns} multilingual/symbol text run(s) (${scripts}) were rasterized with alpha transparency using browser Unicode shaping fallback so glyphs render accurately without blank spaces.`,
+      message: `${fallbackRasterizedRuns} multilingual/symbol text run(s) (${scripts}) were rendered with browser Unicode shaping and paired with an invisible selectable PDF Unicode text layer (/Type0 Identity-H + /ToUnicode + /ActualText).`,
       details:
-        'Zero-dependency PDF 1.4 Type1 backend embeds WinAnsi fonts only; complex Indic scripts, math, arrows, ₹, and color emoji are preserved visually as lossless 3.5x FlateDecode+/SMask graphics.',
+        'Shaped Indic scripts, math, arrows, ₹, and color emoji keep crisp high-DPI visual fidelity while remaining selectable, copy-pasteable, and searchable inside the PDF.',
     });
   }
   if (emojiGlyphs.length > 0) {
@@ -966,7 +966,7 @@ async function extractVectorScene(
         failedWebFonts,
         backendNote:
           fallbackRasterizedRuns > 0
-            ? 'Hybrid output: WinAnsi text is selectable Type1 vector; non-WinAnsi scripts/symbols/emoji use lossless 3.5x alpha-masked canvas fallback.'
+            ? 'Hybrid output: WinAnsi text is selectable Type1 vector; non-WinAnsi scripts/symbols/emoji use shaped high-DPI rendering plus an invisible selectable Type0 Unicode layer.'
             : 'Pure Type1 WinAnsi vector fonts embedded; zero fallback rasterization required.',
       },
       unsupportedCss: Array.from(unsupportedCssSet),
@@ -1124,6 +1124,7 @@ async function extractTextNodeLines(
           opacity: opAlpha,
           clipRect: ctx.clipRect,
           transform: ctx.transform,
+          selectableRuns: raster.selectableRuns,
         });
         continue;
       }
