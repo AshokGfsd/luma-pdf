@@ -1,0 +1,55 @@
+{
+  "name": "luma-pdf",
+  "version": "1.0.0",
+  "description": "Zero-dependency universal TypeScript HTML-to-PDF engine for browser and Node.js with selectable vector text, embedded SVG & logo support, exact @page sizing, and smart page breaks.",
+  "homepage": "https://ashokgfsd.github.io/luma-pdf/",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/AshokGfsd/luma-pdf.git",
+    "directory": "packages/luma-pdf"
+  },
+  "bugs": {
+    "url": "https://github.com/AshokGfsd/luma-pdf/issues"
+  },
+  "type": "module",
+  "license": "MIT",
+  "keywords": [
+    "pdf",
+    "html-to-pdf",
+    "typescript",
+    "zero-dependency",
+    "browser",
+    "nodejs",
+    "pagination",
+    "svg",
+    "vector-pdf",
+    "invoice"
+  ],
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "require": "./dist/index.cjs"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "node build.mjs && npx tsc -p tsconfig.build.json",
+    "prepublishOnly": "npm run build"
+  },
+  "peerDependencies": {
+    "playwright": ">=1.40.0"
+  },
+  "peerDependenciesMeta": {
+    "playwright": {
+      "optional": true
+    }
+  }
+}
